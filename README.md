@@ -31,6 +31,21 @@ python3 model.py --refresh             # veriyi API'den yeniden çek
 Veri ilk çalıştırmada `fpl_data.json` dosyasına kaydedilir; her hafta
 `--refresh` ile güncellenir.
 
+## Altare'da çalıştırma
+
+Paket: `pl-model-altare-paketi.zip` (model.py, web.py, requirements.txt,
+Dockerfile, docker-compose.yml, README.md).
+
+1. Altare panelinde ikinci app slotunda yeni bir Docker App oluştur.
+2. Paketteki dosyaları yükle; compose `build:` desteklenmiyorsa imajı bir
+   registry'ye yükleyip compose'daki `image:` satırını kullan.
+3. Port 8080; uygulama açılışta FPL verisini çekip modeli eğitir,
+   veri 6 saatten eskiyse otomatik yeniler (`/refresh` ile elle de yenilenir).
+4. Web sayfası sıradaki haftanın tüm tahminlerini gösterir;
+   `/api/predict?home=Arsenal&away=Leeds` JSON tahmin verir.
+
+Kaynak kullanımı küçük: ~512 MB RAM sınırı yeterli, Hermes'in yanına sığar.
+
 ## Sınırlar (dürüst not)
 
 - Model yalnızca gol verisine bakar: sakatlık, kadro, hava, motivasyon gibi

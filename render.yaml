@@ -1,0 +1,8 @@
+services:
+  - type: web
+    name: pl-bahis-modeli
+    runtime: docker
+    plan: free
+    envVars:
+      - key: DATA_DIR
+        value: /tmp
