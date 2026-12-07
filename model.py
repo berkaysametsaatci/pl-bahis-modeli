@@ -116,6 +116,8 @@ def parse_matches(rows, name_to_id):
         out.append({
             "home": name_to_id[hname], "away": name_to_id[aname],
             "hg": int(r["FTHG"]), "ag": int(r["FTAG"]),
+            "hthg": int(r["HTHG"]) if r.get("HTHG") else None,
+            "htag": int(r["HTAG"]) if r.get("HTAG") else None,
             "hxg": float(r["HxG"]) if r.get("HxG") else None,
             "axg": float(r["AxG"]) if r.get("AxG") else None,
             "hs": int(r["HS"]) if r.get("HS") else None,
@@ -317,6 +319,8 @@ class Predictor:
         self.matches = matches
         self.elo = Elo(self.team_ids, k=self.elo_k, home_adv=self.elo_home).fit(matches)
         self.xg = XGRatings(self.team_ids).fit(matches)
+        self.corners = CornerRatings(self.team_ids).fit(matches)
+        self.ht = ht_ratios(matches, self.team_ids)
         return self
 
     def predict(self, home, away):
@@ -350,6 +354,234 @@ class Predictor:
             "over25": float(sum(mat[h, a] for h in range(MAX_GOALS + 1)
                                 for a in range(MAX_GOALS + 1) if h + a >= 3)),
         }
+
+
+# ------------------------------------------------------- korner + ilk yarı
+class CornerRatings:
+    """Korner hücum/savunma güçleri + negatif binom toplam dağılımı."""
+
+    def __init__(self, team_ids, half_life=XG_HALF_LIFE):
+        self.teams = list(team_ids)
+        self.half_life = half_life
+
+    def fit(self, matches, ref=None):
+        ref = ref or (matches[-1]["date"] if matches else datetime.now(timezone.utc))
+        self.att = {t: 1.0 for t in self.teams}
+        self.dfn = {t: 1.0 for t in self.teams}
+        played = [m for m in matches if m["hc"] is not None]
+        if not played:
+            self.base, self.home_boost, self.nb_r = 5.0, 1.1, 20.0
+            return self
+        w = {}
+        for m in played:
+            age = max((ref - m["date"]).total_seconds() / 86400, 0)
+            w[id(m)] = 0.5 ** (age / self.half_life)
+        tw = sum(w.values())
+        self.base = sum(w[id(m)] * (m["hc"] + m["ac"]) for m in played) / (2 * tw)
+        home_c = sum(w[id(m)] * m["hc"] for m in played) / tw
+        away_c = sum(w[id(m)] * m["ac"] for m in played) / tw
+        self.home_boost = math.sqrt(home_c / away_c) if away_c else 1.1
+        for _ in range(60):
+            new_att, new_dfn = {}, {}
+            for t in self.teams:
+                num_a = den_a = num_d = den_d = 0.0
+                for m in played:
+                    mw = w[id(m)]
+                    if m["home"] == t:
+                        num_a += mw * m["hc"]; den_a += mw * self.base * self.dfn[m["away"]] * self.home_boost
+                        num_d += mw * m["ac"]; den_d += mw * self.base * self.att[m["away"]] / self.home_boost
+                    elif m["away"] == t:
+                        num_a += mw * m["ac"]; den_a += mw * self.base * self.dfn[m["home"]] / self.home_boost
+                        num_d += mw * m["hc"]; den_d += mw * self.base * self.att[m["home"]] * self.home_boost
+                new_att[t] = num_a / den_a if den_a else 1.0
+                new_dfn[t] = num_d / den_d if den_d else 1.0
+            ma = sum(new_att.values()) / len(new_att)
+            md = sum(new_dfn.values()) / len(new_dfn)
+            self.att = {t: v / ma for t, v in new_att.items()}
+            self.dfn = {t: v / md for t, v in new_dfn.items()}
+        totals = np.array([m["hc"] + m["ac"] for m in played], dtype=float)
+        mu, var = totals.mean(), totals.var()
+        self.nb_r = float(mu * mu / max(var - mu, 1e-6)) if var > mu else 100.0
+        return self
+
+    def expected(self, home, away):
+        ch = self.base * self.att[home] * self.dfn[away] * self.home_boost
+        ca = self.base * self.att[away] * self.dfn[home] / self.home_boost
+        return ch, ca
+
+    def total_probs(self, home, away, lines=(7.5, 8.5, 9.5, 10.5, 11.5, 12.5)):
+        ch, ca = self.expected(home, away)
+        mu = ch + ca
+        r = self.nb_r
+        p = r / (r + mu)
+        ks = np.arange(0, 40)
+        from scipy.stats import nbinom
+        pmf = nbinom.pmf(ks, r, p)
+        out = {}
+        for line in lines:
+            over = float(pmf[ks > line].sum())
+            out[line] = {"over": over, "under": 1 - over}
+        return {"expected_home": ch, "expected_away": ca, "expected_total": mu,
+                "lines": out}
+
+
+def ht_ratios(matches, team_ids):
+    """Takım bazında ilk yarı gol payları (lig ortalamasına büzülmüş)."""
+    played = [m for m in matches if m["hthg"] is not None]
+    if not played:
+        return 0.45, {t: 0.45 for t in team_ids}, {t: 0.45 for t in team_ids}
+    league_r = (sum(m["hthg"] + m["htag"] for m in played)
+                / max(sum(m["hg"] + m["ag"] for m in played), 1))
+    att, dfn = {}, {}
+    alpha = 10.0  # büzülme gücü (gol cinsinden)
+    for t in team_ids:
+        ht_f = sum(m["hthg"] if m["home"] == t else m["htag"]
+                   for m in played if t in (m["home"], m["away"]))
+        ft_f = sum(m["hg"] if m["home"] == t else m["ag"]
+                   for m in played if t in (m["home"], m["away"]))
+        ht_a = sum(m["htag"] if m["home"] == t else m["hthg"]
+                   for m in played if t in (m["home"], m["away"]))
+        ft_a = sum(m["ag"] if m["home"] == t else m["hg"]
+                   for m in played if t in (m["home"], m["away"]))
+        att[t] = (ht_f + alpha * league_r) / (ft_f + alpha)
+        dfn[t] = (ht_a + alpha * league_r) / (ft_a + alpha)
+    return league_r, att, dfn
+
+
+def _score_matrix(lam, mu, rho=DC_RHO):
+    ph = poisson.pmf(np.arange(MAX_GOALS + 1), lam)
+    pa = poisson.pmf(np.arange(MAX_GOALS + 1), mu)
+    mat = np.outer(ph, pa)
+    for h in range(2):
+        for a in range(2):
+            mat[h, a] *= _tau(h, a, lam, mu, rho)
+    return mat / mat.sum()
+
+
+def fair_odds(p):
+    return round(1.0 / p, 2) if p > 0.001 else None
+
+
+def confidence(p):
+    if p >= 0.65:
+        return "GÜÇLÜ"
+    if p >= 0.55:
+        return "ORTA"
+    return "ZAYIF"
+
+
+def markets(pred, home, away):
+    """Tüm bahis marketleri + öneri seçimi. pred: eğitilmiş Predictor."""
+    p = pred.predict(home, away)
+    lam, mu = p["xg_home"], p["xg_away"]
+    mat = _score_matrix(lam, mu)
+    H, A = MAX_GOALS + 1, MAX_GOALS + 1
+    idx_h, idx_a = np.meshgrid(np.arange(H), np.arange(A), indexing="ij")
+    total = idx_h + idx_a
+
+    def s(mask):
+        return float(mat[mask].sum())
+
+    m = {}
+    # maç sonucu / çifte şans
+    m["1"] = p["p_home"]; m["X"] = p["p_draw"]; m["2"] = p["p_away"]
+    m["1X"] = m["1"] + m["X"]; m["X2"] = m["X"] + m["2"]; m["12"] = m["1"] + m["2"]
+    # gol alt/üst
+    for line in (0.5, 1.5, 2.5, 3.5, 4.5):
+        m[f"Üst {line}"] = s(total > line)
+        m[f"Alt {line}"] = 1 - m[f"Üst {line}"]
+    # KG
+    m["KG Var"] = s((idx_h >= 1) & (idx_a >= 1))
+    m["KG Yok"] = 1 - m["KG Var"]
+    # takım golleri
+    for line in (0.5, 1.5, 2.5):
+        m[f"Ev Üst {line}"] = s(idx_h > line)
+        m[f"Ev Alt {line}"] = 1 - m[f"Ev Üst {line}"]
+        m[f"Dep Üst {line}"] = s(idx_a > line)
+        m[f"Dep Alt {line}"] = 1 - m[f"Dep Üst {line}"]
+    # gol yemeden kazanma / clean sheet
+    m["Ev gol yemeden kazanır"] = s((idx_a == 0) & (idx_h >= 1))
+    m["Dep gol yemeden kazanır"] = s((idx_h == 0) & (idx_a >= 1))
+    # Asya handikap (tam/yarım çizgiler, iade dahil beklenen değer ayrı hesaplanır)
+    for line in (-1.5, -1.0, -0.5, 0.5, 1.0, 1.5):
+        diff = idx_h - idx_a + line
+        m[f"AH Ev {line:+.1f}"] = s(diff > 0)
+        m[f"AH Dep {-line:+.1f}"] = s(diff < 0)
+    # ilk yarı
+    league_r, ht_att, ht_dfn = pred.ht
+    r_h = (ht_att[home] + ht_dfn[away]) / 2
+    r_a = (ht_att[away] + ht_dfn[home]) / 2
+    lam1, mu1 = lam * r_h, mu * r_a
+    mat1 = _score_matrix(lam1, mu1, rho=0.0)  # İY'de DC düzeltmesi uygulanmaz
+    tot1 = total
+    m["İY 1"] = float(np.tril(mat1, -1).sum())
+    m["İY X"] = float(np.trace(mat1))
+    m["İY 2"] = float(np.triu(mat1, 1).sum())
+    for line in (0.5, 1.5, 2.5):
+        m[f"İY Üst {line}"] = float(mat1[tot1 > line].sum())
+        m[f"İY Alt {line}"] = 1 - m[f"İY Üst {line}"]
+    m["İY KG Var"] = float(mat1[1:, 1:].sum())
+    # İY/MS kombineleri (2. yarı bağımsız Poisson)
+    lam2, mu2 = max(lam - lam1, 0.01), max(mu - mu1, 0.01)
+    mat2 = _score_matrix(lam2, mu2)
+    htft = {}
+    for h1 in range(6):
+        for a1 in range(6):
+            ht_res = "1" if h1 > a1 else ("X" if h1 == a1 else "2")
+            for h2 in range(6):
+                for a2 in range(6):
+                    ft_res = "1" if h1 + h2 > a1 + a2 else ("X" if h1 + h2 == a1 + a2 else "2")
+                    key = f"{ht_res}/{ft_res}"
+                    htft[key] = htft.get(key, 0.0) + mat1[h1, a1] * mat2[h2, a2]
+    for k, v in htft.items():
+        m[f"İY/MS {k}"] = float(v)
+    # kombineler
+    m["1 & Üst 2.5"] = s((idx_h > idx_a) & (total > 2.5))
+    m["2 & Üst 2.5"] = s((idx_a > idx_h) & (total > 2.5))
+    m["1 & KG Var"] = s((idx_h > idx_a) & (idx_a >= 1))
+    m["2 & KG Var"] = s((idx_a > idx_h) & (idx_h >= 1))
+    m["KG Var & Üst 2.5"] = s((idx_h >= 1) & (idx_a >= 1) & (total > 2.5))
+    m["1X & Alt 3.5"] = s((idx_h >= idx_a) & (total < 3.5))
+    m["X2 & Alt 3.5"] = s((idx_a >= idx_h) & (total < 3.5))
+    # korner
+    corners = pred.corners.total_probs(home, away)
+    for line, pr in corners["lines"].items():
+        m[f"Korner Üst {line}"] = pr["over"]
+        m[f"Korner Alt {line}"] = pr["under"]
+
+    # --- öneri seçimi ---
+    candidates = []
+    def add(name, prob, min_p):
+        if prob >= min_p:
+            candidates.append({"market": name, "p": prob,
+                               "fair_odds": fair_odds(prob),
+                               "confidence": confidence(prob)})
+    best_1x2 = max((m["1"], "1"), (m["X"], "X"), (m["2"], "2"))
+    add(f"MS {best_1x2[1]}", best_1x2[0], 0.55)
+    best_dc = max((m["1X"], "1X"), (m["X2"], "X2"), (m["12"], "12"))
+    add(f"Çifte Şans {best_dc[1]}", best_dc[0], 0.72)
+    add("Üst 2.5" if m["Üst 2.5"] >= m["Alt 2.5"] else "Alt 2.5",
+        max(m["Üst 2.5"], m["Alt 2.5"]), 0.58)
+    add("Alt 3.5", m["Alt 3.5"], 0.66)
+    add("Üst 1.5", m["Üst 1.5"], 0.76)
+    add("KG Var" if m["KG Var"] >= m["KG Yok"] else "KG Yok",
+        max(m["KG Var"], m["KG Yok"]), 0.58)
+    add("İY Üst 0.5", m["İY Üst 0.5"], 0.66)
+    add("İY Alt 1.5", m["İY Alt 1.5"], 0.64)
+    best_ht = max((m["İY 1"], "İY 1"), (m["İY X"], "İY X"), (m["İY 2"], "İY 2"))
+    add(best_ht[1], best_ht[0], 0.50)
+    add("Korner Üst 9.5" if m["Korner Üst 9.5"] >= m["Korner Alt 9.5"] else "Korner Alt 9.5",
+        max(m["Korner Üst 9.5"], m["Korner Alt 9.5"]), 0.58)
+    add("Korner Alt 10.5", m["Korner Alt 10.5"], 0.66)
+    add("Korner Üst 8.5", m["Korner Üst 8.5"], 0.68)
+    for combo in ("1 & Üst 2.5", "2 & Üst 2.5", "1 & KG Var", "2 & KG Var",
+                  "KG Var & Üst 2.5", "1X & Alt 3.5", "X2 & Alt 3.5"):
+        add(combo, m[combo], 0.46)
+    recommendations = sorted(candidates, key=lambda c: -c["p"])[:4]
+
+    return {"prediction": p, "markets": m, "corners": corners,
+            "ht_expected": {"home": lam1, "away": mu1},
+            "recommendations": recommendations}
 
 
 # ------------------------------------------------------------------- backtest
