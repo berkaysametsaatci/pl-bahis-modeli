@@ -42,8 +42,12 @@ from scipy.stats import poisson
 DATA_DIR = os.environ.get("DATA_DIR", os.path.dirname(__file__))
 FPL_FILE = os.path.join(DATA_DIR, "fpl_data.json")
 FD_FILE = os.path.join(DATA_DIR, "football_data.csv")
+ODDS_FILE = os.path.join(DATA_DIR, "fixtures_odds.csv")
+PREV_FILE = os.path.join(DATA_DIR, "prev_season.csv")
 FPL_API = "https://fantasy.premierleague.com/api"
 FD_URL = "https://www.football-data.co.uk/mmz4281/2627/E0.csv"
+ODDS_URL = "https://www.football-data.co.uk/fixtures.csv"
+PREV_URL = "https://www.football-data.co.uk/mmz4281/2526/E0.csv"
 HEADERS = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
                          "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126 Safari/537.36"}
 MAX_GOALS = 8
@@ -73,23 +77,39 @@ ALIASES = {
 def fetch_all():
     boot = requests.get(f"{FPL_API}/bootstrap-static/", headers=HEADERS, timeout=30).json()
     fix = requests.get(f"{FPL_API}/fixtures/", headers=HEADERS, timeout=30).json()
+    players = [{k: p.get(k) for k in
+                ("id", "web_name", "team", "element_type", "minutes",
+                 "expected_goals", "expected_assists", "goals_scored",
+                 "assists", "chance_of_playing_next_round", "news", "status")}
+               for p in boot["elements"]]
     with open(FPL_FILE, "w", encoding="utf-8") as fh:
-        json.dump({"teams": boot["teams"], "fixtures": fix,
+        json.dump({"teams": boot["teams"], "fixtures": fix, "players": players,
                    "fetched_at": datetime.now(timezone.utc).isoformat()}, fh)
-    r = requests.get(FD_URL, headers=HEADERS, timeout=30)
-    r.raise_for_status()
-    with open(FD_FILE, "w", encoding="utf-8") as fh:
-        fh.write(r.text)
+    for url, path in ((FD_URL, FD_FILE), (ODDS_URL, ODDS_FILE), (PREV_URL, PREV_FILE)):
+        r = requests.get(url, headers=HEADERS, timeout=30)
+        r.raise_for_status()
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(r.text)
+
+
+def _read_csv(path):
+    with open(path, encoding="utf-8-sig") as fh:
+        text = fh.read()
+    rows = list(csv.DictReader(io.StringIO(text)))
+    # requests'in yazdığı BOM kalıntısını anahtarlardan temizle
+    cleaned = []
+    for r in rows:
+        cleaned.append({(k or "").strip().lstrip("ï»¿\ufeff"): v for k, v in r.items()})
+    return cleaned
 
 
 def load_data(refresh=False):
-    if refresh or not (os.path.exists(FPL_FILE) and os.path.exists(FD_FILE)):
+    needed = (FPL_FILE, FD_FILE, ODDS_FILE, PREV_FILE)
+    if refresh or not all(os.path.exists(p) for p in needed):
         fetch_all()
     with open(FPL_FILE, encoding="utf-8") as fh:
         fpl = json.load(fh)
-    with open(FD_FILE, encoding="utf-8-sig") as fh:
-        rows = list(csv.DictReader(io.StringIO(fh.read())))
-    return fpl, rows
+    return fpl, _read_csv(FD_FILE), _read_csv(ODDS_FILE), _read_csv(PREV_FILE)
 
 
 def team_maps(fpl):
@@ -126,9 +146,97 @@ def parse_matches(rows, name_to_id):
             "ast": int(r["AST"]) if r.get("AST") else None,
             "hc": int(r["HC"]) if r.get("HC") else None,
             "ac": int(r["AC"]) if r.get("AC") else None,
+            "hy": int(r["HY"]) if r.get("HY") else None,
+            "ay": int(r["AY"]) if r.get("AY") else None,
+            "hr": int(r["HR"]) if r.get("HR") else None,
+            "ar": int(r["AR"]) if r.get("AR") else None,
+            "hcards": (int(r["HY"]) + int(r["HR"])) if r.get("HY") else None,
+            "acards": (int(r["AY"]) + int(r["AR"])) if r.get("AY") else None,
+            "referee": r.get("Referee") or None,
+            "odds": {
+                "avg_h": _f(r.get("AvgH")), "avg_d": _f(r.get("AvgD")),
+                "avg_a": _f(r.get("AvgA")), "max_h": _f(r.get("MaxH")),
+                "max_d": _f(r.get("MaxD")), "max_a": _f(r.get("MaxA")),
+                "avg_over25": _f(r.get("Avg>2.5")), "avg_under25": _f(r.get("Avg<2.5")),
+                "max_over25": _f(r.get("Max>2.5")), "max_under25": _f(r.get("Max<2.5")),
+            },
             "date": dt,
         })
     return sorted(out, key=lambda m: m["date"])
+
+
+def _f(v):
+    try:
+        return float(v) if v not in (None, "") else None
+    except (TypeError, ValueError):
+        return None
+
+
+def supplement_with_fpl(matches, fpl, by_id):
+    """football-data'nın henüz işlemediği oynanmış maçları FPL'den ekler
+    (Elo tazeliği için; xG istatistikleri boş kalır)."""
+    seen = {(m["home"], m["away"], m["date"].date()) for m in matches}
+    extra = []
+    for f in fpl["fixtures"]:
+        if not f["finished"] or f["team_h_score"] is None:
+            continue
+        dt = datetime.fromisoformat(f["kickoff_time"].replace("Z", "+00:00"))
+        if (f["team_h"], f["team_a"], dt.date()) in seen:
+            continue
+        extra.append({
+            "home": f["team_h"], "away": f["team_a"],
+            "hg": f["team_h_score"], "ag": f["team_a_score"],
+            "hthg": None, "htag": None, "hxg": None, "axg": None,
+            "hs": None, "as": None, "hst": None, "ast": None,
+            "hc": None, "ac": None, "hy": None, "ay": None,
+            "hr": None, "ar": None, "referee": None, "odds": {},
+            "date": dt, "fpl_only": True,
+        })
+    return sorted(matches + extra, key=lambda m: m["date"])
+
+
+def parse_odds(odds_rows, name_to_id):
+    """fixtures.csv oranlarını (ev, dep) -> oran sözlüğü olarak verir."""
+    out = {}
+    for r in odds_rows:
+        if r.get("Div") != "E0":
+            continue
+        hname = ALIASES.get(r["HomeTeam"], r["HomeTeam"])
+        aname = ALIASES.get(r["AwayTeam"], r["AwayTeam"])
+        if hname not in name_to_id or aname not in name_to_id:
+            continue
+        out[(name_to_id[hname], name_to_id[aname])] = {
+            "referee": r.get("Referee") or None,
+            "avg_h": _f(r.get("AvgH")), "avg_d": _f(r.get("AvgD")),
+            "avg_a": _f(r.get("AvgA")), "max_h": _f(r.get("MaxH")),
+            "max_d": _f(r.get("MaxD")), "max_a": _f(r.get("MaxA")),
+            "avg_over25": _f(r.get("Avg>2.5")), "avg_under25": _f(r.get("Avg<2.5")),
+            "max_over25": _f(r.get("Max>2.5")), "max_under25": _f(r.get("Max<2.5")),
+            "ah_line": _f(r.get("AHh")), "ah_h": _f(r.get("AvgAHH")),
+            "ah_a": _f(r.get("AvgAHA")),
+        }
+    return out
+
+
+def parse_h2h(prev_rows, matches, name_to_id):
+    """Geçen sezon + bu sezon sonuçlarından ikili karşılaşma geçmişi."""
+    hist = {}
+    def add(h, a, hg, ag, date):
+        key = tuple(sorted((h, a)))
+        hist.setdefault(key, []).append(
+            {"home": h, "away": a, "hg": hg, "ag": ag, "date": date})
+    for r in prev_rows:
+        if not r.get("FTHG"):
+            continue
+        hname = ALIASES.get(r["HomeTeam"], r["HomeTeam"])
+        aname = ALIASES.get(r["AwayTeam"], r["AwayTeam"])
+        if hname in name_to_id and aname in name_to_id:
+            add(name_to_id[hname], name_to_id[aname], int(r["FTHG"]),
+                int(r["FTAG"]), r["Date"])
+    for m in matches:
+        add(m["home"], m["away"], m["hg"], m["ag"],
+            m["date"].strftime("%d/%m/%Y"))
+    return hist
 
 
 def upcoming_fixtures(fpl):
@@ -320,11 +428,22 @@ class Predictor:
         self.elo = Elo(self.team_ids, k=self.elo_k, home_adv=self.elo_home).fit(matches)
         self.xg = XGRatings(self.team_ids).fit(matches)
         self.corners = CornerRatings(self.team_ids).fit(matches)
+        self.cards = CountRatings(self.team_ids, "hcards", "acards").fit(matches)
+        self.shots = CountRatings(self.team_ids, "hs", "as").fit(matches)
+        self.ref_factors = referee_card_factors(matches)
         self.ht = ht_ratios(matches, self.team_ids)
+        self.injuries = {}
+        return self
+
+    def set_injuries(self, report):
+        self.injuries = report or {}
         return self
 
     def predict(self, home, away):
         lam, mu = self.xg.expected_xg(home, away)
+        if self.injuries:
+            lam_f, mu_f = injury_factors(self.injuries, home, away)
+            lam, mu = lam * lam_f, mu * mu_f
         ph = poisson.pmf(np.arange(MAX_GOALS + 1), lam)
         pa = poisson.pmf(np.arange(MAX_GOALS + 1), mu)
         mat = np.outer(ph, pa)
@@ -448,6 +567,265 @@ def ht_ratios(matches, team_ids):
     return league_r, att, dfn
 
 
+class CountRatings:
+    """Sayım istatistikleri (kart, şut) için genel güç modeli + NB dağılımı.
+    home_key/away_key: maç sözlüğündeki ev/deplasman sayım alanları."""
+
+    def __init__(self, team_ids, home_key, away_key, half_life=XG_HALF_LIFE):
+        self.teams = list(team_ids)
+        self.hk, self.ak = home_key, away_key
+        self.half_life = half_life
+
+    def fit(self, matches, ref=None):
+        ref = ref or (matches[-1]["date"] if matches else datetime.now(timezone.utc))
+        self.att = {t: 1.0 for t in self.teams}
+        self.dfn = {t: 1.0 for t in self.teams}
+        played = [m for m in matches if m.get(self.hk) is not None]
+        if not played:
+            self.base, self.home_boost, self.nb_r = 1.0, 1.0, 20.0
+            return self
+        w = {}
+        for m in played:
+            age = max((ref - m["date"]).total_seconds() / 86400, 0)
+            w[id(m)] = 0.5 ** (age / self.half_life)
+        tw = sum(w.values())
+        self.base = sum(w[id(m)] * (m[self.hk] + m[self.ak]) for m in played) / (2 * tw)
+        home_v = sum(w[id(m)] * m[self.hk] for m in played) / tw
+        away_v = sum(w[id(m)] * m[self.ak] for m in played) / tw
+        self.home_boost = math.sqrt(home_v / away_v) if away_v else 1.0
+        for _ in range(60):
+            new_att, new_dfn = {}, {}
+            for t in self.teams:
+                num_a = den_a = num_d = den_d = 0.0
+                for m in played:
+                    mw = w[id(m)]
+                    if m["home"] == t:
+                        num_a += mw * m[self.hk]; den_a += mw * self.base * self.dfn[m["away"]] * self.home_boost
+                        num_d += mw * m[self.ak]; den_d += mw * self.base * self.att[m["away"]] / self.home_boost
+                    elif m["away"] == t:
+                        num_a += mw * m[self.ak]; den_a += mw * self.base * self.dfn[m["home"]] / self.home_boost
+                        num_d += mw * m[self.hk]; den_d += mw * self.base * self.att[m["home"]] * self.home_boost
+                new_att[t] = num_a / den_a if den_a else 1.0
+                new_dfn[t] = num_d / den_d if den_d else 1.0
+            ma = sum(new_att.values()) / len(new_att)
+            md = sum(new_dfn.values()) / len(new_dfn)
+            self.att = {t: v / ma for t, v in new_att.items()}
+            self.dfn = {t: v / md for t, v in new_dfn.items()}
+        totals = np.array([m[self.hk] + m[self.ak] for m in played], dtype=float)
+        mu, var = totals.mean(), totals.var()
+        self.nb_r = float(mu * mu / max(var - mu, 1e-6)) if var > mu else 100.0
+        return self
+
+    def expected(self, home, away):
+        eh = self.base * self.att[home] * self.dfn[away] * self.home_boost
+        ea = self.base * self.att[away] * self.dfn[home] / self.home_boost
+        return eh, ea
+
+    def _nb_probs(self, mu, lines):
+        from scipy.stats import nbinom
+        r = self.nb_r
+        p = r / (r + mu)
+        ks = np.arange(0, 60)
+        pmf = nbinom.pmf(ks, r, p)
+        return {line: {"over": float(pmf[ks > line].sum()),
+                       "under": float(pmf[ks <= line].sum())} for line in lines}
+
+    def total_probs(self, home, away, lines):
+        eh, ea = self.expected(home, away)
+        return {"expected_home": eh, "expected_away": ea,
+                "expected_total": eh + ea, "lines": self._nb_probs(eh + ea, lines)}
+
+
+def referee_card_factors(matches):
+    """Hakem başına kart ortalamasının lig ortalamasına oranı."""
+    by_ref, totals = {}, []
+    for m in matches:
+        if m.get("hy") is None or not m.get("referee"):
+            continue
+        cards = m["hy"] + m["ay"] + m["hr"] + m["ar"]
+        by_ref.setdefault(m["referee"], []).append(cards)
+        totals.append(cards)
+    if not totals:
+        return {}
+    league = sum(totals) / len(totals)
+    out = {}
+    for ref, vals in by_ref.items():
+        # az maçlı hakemleri lig ortalamasına büz
+        n = len(vals)
+        avg = (sum(vals) + 4 * league) / (n + 4)
+        out[ref] = {"factor": avg / league, "matches": n,
+                    "avg_cards": sum(vals) / n}
+    return out
+
+
+# ------------------------------------------------------- sakatlık / kadro
+def injury_report(players, team_ids):
+    """FPL oyuncu verisinden takım bazında sakatlık etkisi.
+    Dönen: {team_id: {"att_loss", "def_loss", "absentees": [...]}}"""
+    report = {}
+    for t in team_ids:
+        squad = [p for p in players if p["team"] == t]
+        team_xg = sum(float(p["expected_goals"] or 0) for p in squad) or 1.0
+        team_xa = sum(float(p["expected_assists"] or 0) for p in squad) or 1.0
+        def_minutes = sum(p["minutes"] for p in squad
+                          if p["element_type"] in (1, 2)) or 1
+        att_loss = def_loss = 0.0
+        absentees = []
+        for p in squad:
+            chance = p["chance_of_playing_next_round"]
+            if chance is None or chance >= 100:
+                continue
+            if p["minutes"] < 180:  # düzenli oynamayanı sayma
+                continue
+            miss = 1 - chance / 100.0
+            if p["element_type"] in (3, 4):
+                share = (float(p["expected_goals"] or 0) / team_xg
+                         + float(p["expected_assists"] or 0) / team_xa) / 2
+                att_loss += share * miss
+            else:
+                share = p["minutes"] / def_minutes
+                def_loss += share * miss
+            absentees.append({"name": p["web_name"], "chance": chance,
+                              "news": p["news"] or "", "minutes": p["minutes"]})
+        report[t] = {"att_loss": att_loss, "def_loss": def_loss,
+                     "absentees": sorted(absentees, key=lambda x: -x["minutes"])}
+    return report
+
+
+def injury_factors(report, home, away):
+    """Sakatlık kayıplarını λ çarpanlarına çevirir (üst sınırlı)."""
+    rh = report.get(home, {"att_loss": 0, "def_loss": 0})
+    ra = report.get(away, {"att_loss": 0, "def_loss": 0})
+    lam_f = max(0.82, 1 - 0.8 * rh["att_loss"]) * min(1.15, 1 + 0.6 * ra["def_loss"])
+    mu_f = max(0.82, 1 - 0.8 * ra["att_loss"]) * min(1.15, 1 + 0.6 * rh["def_loss"])
+    return lam_f, mu_f
+
+
+# ------------------------------------------------------- dinlenme / hava
+def rest_info(matches, team_id, kickoff_iso):
+    kick = datetime.fromisoformat(kickoff_iso.replace("Z", "+00:00"))
+    past = [m for m in matches if team_id in (m["home"], m["away"])
+            and m["date"] < kick]
+    if not past:
+        return {"rest_days": None, "last14": 0}
+    last = max(m["date"] for m in past)
+    return {"rest_days": (kick - last).days,
+            "last14": sum(1 for m in past if (kick - m["date"]).days <= 14)}
+
+
+STADIUMS = {  # takım adı -> (enlem, boylam)
+    "Arsenal": (51.555, -0.108), "Aston Villa": (52.509, -1.885),
+    "Bournemouth": (50.735, -1.838), "Brentford": (51.491, -0.289),
+    "Brighton": (50.861, -0.083), "Chelsea": (51.482, -0.191),
+    "Coventry City": (52.448, -1.495), "Crystal Palace": (51.398, -0.086),
+    "Everton": (53.427, -3.004), "Fulham": (51.475, -0.222),
+    "Hull City": (53.746, -0.367), "Ipswich Town": (52.055, 1.145),
+    "Leeds": (53.778, -1.572), "Liverpool": (53.431, -2.961),
+    "Man City": (53.483, -2.200), "Man Utd": (53.463, -2.291),
+    "Newcastle": (54.975, -1.622), "Nott'm Forest": (52.940, -1.133),
+    "Spurs": (51.604, -0.066), "Sunderland": (54.915, -1.388),
+    "Wolves": (52.590, -2.130),
+}
+
+
+def fetch_weather(team_name, kickoff_iso):
+    """met.no'dan maç saatine en yakın hava tahmini (başarısızsa None)."""
+    coords = STADIUMS.get(team_name)
+    if not coords:
+        return None
+    try:
+        r = requests.get(
+            "https://api.met.no/weatherapi/locationforecast/2.0/compact",
+            params={"lat": coords[0], "lon": coords[1]},
+            headers={"User-Agent": "pl-bahis-modeli/1.0 github.com/berkaysametsaatci"},
+            timeout=15)
+        r.raise_for_status()
+        series = r.json()["properties"]["timeseries"]
+        kick = datetime.fromisoformat(kickoff_iso.replace("Z", "+00:00"))
+        best = min(series, key=lambda s: abs(
+            (datetime.fromisoformat(s["time"].replace("Z", "+00:00")) - kick).total_seconds()))
+        if abs((datetime.fromisoformat(best["time"].replace("Z", "+00:00")) - kick).total_seconds()) > 6 * 3600:
+            return None
+        det = best["data"]["instant"]["details"]
+        precip = best["data"].get("next_1_hours", {}).get("details", {}).get("precipitation_amount")
+        return {"temp": det.get("air_temperature"),
+                "wind": det.get("wind_speed"), "precip": precip}
+    except Exception:
+        return None
+
+
+# ------------------------------------------------------- value analizi
+def value_rows(mk, odds):
+    """Model olasılığı vs şirket oranı: EV ve Kelly."""
+    if not odds:
+        return []
+    m = mk["markets"]
+    specs = [
+        ("MS 1", m["1"], odds.get("avg_h"), odds.get("max_h")),
+        ("MS X", m["X"], odds.get("avg_d"), odds.get("max_d")),
+        ("MS 2", m["2"], odds.get("avg_a"), odds.get("max_a")),
+        ("Üst 2.5", m["Üst 2.5"], odds.get("avg_over25"), odds.get("max_over25")),
+        ("Alt 2.5", m["Alt 2.5"], odds.get("avg_under25"), odds.get("max_under25")),
+    ]
+    rows = []
+    for name, p, avg, mx in specs:
+        price = mx or avg
+        if not price:
+            continue
+        ev = p * price - 1
+        kelly = max(0.0, ev / (price - 1)) if price > 1 else 0.0
+        rows.append({"market": name, "p": p, "fair": fair_odds(p),
+                     "avg_odds": avg, "max_odds": mx, "price": price,
+                     "ev": ev, "kelly": kelly, "quarter_kelly": kelly / 4,
+                     "is_value": ev >= 0.05})
+    return rows
+
+
+def value_backtest(matches, team_ids, weeks=6, edge=0.05):
+    """Kapanış oranlarıyla (Avg) value stratejisinin geriye dönük testi."""
+    start = matches[0]["date"]
+    def wk(m):
+        return int((m["date"] - start).days // 7)
+    weeks_all = sorted({wk(m) for m in matches})
+    test_weeks = weeks_all[-weeks:]
+    stats = {"bets": 0, "wins": 0, "profit": 0.0, "staked": 0.0,
+             "bets_ou": 0, "wins_ou": 0, "profit_ou": 0.0}
+    for w in test_weeks:
+        train = [m for m in matches if wk(m) < w]
+        test = [m for m in matches if wk(m) == w]
+        if len(train) < 40:
+            continue
+        pred = Predictor(team_ids).fit(train)
+        for m in test:
+            o = m.get("odds") or {}
+            if not o.get("avg_h"):
+                continue
+            p = pred.predict(m["home"], m["away"])
+            cands = [(p["p_home"], o["avg_h"], m["hg"] > m["ag"]),
+                     (p["p_draw"], o["avg_d"], m["hg"] == m["ag"]),
+                     (p["p_away"], o["avg_a"], m["ag"] > m["hg"])]
+            for prob, price, won in cands:
+                if price and prob * price - 1 >= edge:
+                    stats["bets"] += 1
+                    stats["staked"] += 1
+                    stats["wins"] += int(won)
+                    stats["profit"] += (price - 1) if won else -1
+            if o.get("avg_over25"):
+                mk = markets(pred, m["home"], m["away"])["markets"]
+                for prob, price, won in (
+                        (mk["Üst 2.5"], o["avg_over25"], m["hg"] + m["ag"] >= 3),
+                        (mk["Alt 2.5"], o["avg_under25"], m["hg"] + m["ag"] <= 2)):
+                    if price and prob * price - 1 >= edge:
+                        stats["bets_ou"] += 1
+                        stats["wins_ou"] += int(won)
+                        stats["profit_ou"] += (price - 1) if won else -1
+    total_bets = stats["bets"] + stats["bets_ou"]
+    total_profit = stats["profit"] + stats["profit_ou"]
+    return {**stats, "total_bets": total_bets, "total_profit": total_profit,
+            "roi": (total_profit / total_bets * 100) if total_bets else 0.0,
+            "edge": edge, "weeks": weeks}
+
+
 def _score_matrix(lam, mu, rho=DC_RHO):
     ph = poisson.pmf(np.arange(MAX_GOALS + 1), lam)
     pa = poisson.pmf(np.arange(MAX_GOALS + 1), mu)
@@ -470,7 +848,7 @@ def confidence(p):
     return "ZAYIF"
 
 
-def markets(pred, home, away):
+def markets(pred, home, away, odds=None):
     """Tüm bahis marketleri + öneri seçimi. pred: eğitilmiş Predictor."""
     p = pred.predict(home, away)
     lam, mu = p["xg_home"], p["xg_away"]
@@ -548,6 +926,33 @@ def markets(pred, home, away):
     for line, pr in corners["lines"].items():
         m[f"Korner Üst {line}"] = pr["over"]
         m[f"Korner Alt {line}"] = pr["under"]
+    # kart (hakem faktörüyle)
+    cards = pred.cards.total_probs(home, away, lines=(2.5, 3.5, 4.5, 5.5, 6.5))
+    ref_name = (odds or {}).get("referee") if odds else None
+    ref_factor = 1.0
+    if ref_name and ref_name in pred.ref_factors:
+        ref_factor = 0.5 + 0.5 * pred.ref_factors[ref_name]["factor"]
+        cards = pred.cards.total_probs(home, away, lines=(2.5, 3.5, 4.5, 5.5, 6.5))
+        mu_c = cards["expected_total"] * ref_factor
+        cards["lines"] = pred.cards._nb_probs(mu_c, (2.5, 3.5, 4.5, 5.5, 6.5))
+        cards["expected_total"] = mu_c
+    for line, pr in cards["lines"].items():
+        m[f"Kart Üst {line}"] = pr["over"]
+        m[f"Kart Alt {line}"] = pr["under"]
+    # şut
+    shots = pred.shots.total_probs(home, away, lines=(19.5, 21.5, 23.5, 25.5, 27.5))
+    for line, pr in shots["lines"].items():
+        m[f"Şut Üst {line}"] = pr["over"]
+        m[f"Şut Alt {line}"] = pr["under"]
+    eh_s, ea_s = pred.shots.expected(home, away)
+    for label, mu_t in (("Ev Şut", eh_s), ("Dep Şut", ea_s)):
+        base_line = math.floor(mu_t) + 0.5
+        for line in (base_line - 2, base_line, base_line + 2):
+            if line < 0.5:
+                continue
+            pr = pred.shots._nb_probs(mu_t, (line,))[line]
+            m[f"{label} Üst {line}"] = pr["over"]
+            m[f"{label} Alt {line}"] = pr["under"]
 
     # --- öneri seçimi ---
     candidates = []
@@ -574,12 +979,18 @@ def markets(pred, home, away):
         max(m["Korner Üst 9.5"], m["Korner Alt 9.5"]), 0.58)
     add("Korner Alt 10.5", m["Korner Alt 10.5"], 0.66)
     add("Korner Üst 8.5", m["Korner Üst 8.5"], 0.68)
+    add("Kart Üst 3.5" if m["Kart Üst 3.5"] >= m["Kart Alt 3.5"] else "Kart Alt 3.5",
+        max(m["Kart Üst 3.5"], m["Kart Alt 3.5"]), 0.60)
+    add("Kart Alt 4.5", m["Kart Alt 4.5"], 0.66)
     for combo in ("1 & Üst 2.5", "2 & Üst 2.5", "1 & KG Var", "2 & KG Var",
                   "KG Var & Üst 2.5", "1X & Alt 3.5", "X2 & Alt 3.5"):
         add(combo, m[combo], 0.46)
     recommendations = sorted(candidates, key=lambda c: -c["p"])[:4]
 
     return {"prediction": p, "markets": m, "corners": corners,
+            "cards": cards, "shots": shots,
+            "referee": {"name": ref_name, "factor": ref_factor,
+                        "info": pred.ref_factors.get(ref_name) if ref_name else None},
             "ht_expected": {"home": lam1, "away": mu1},
             "recommendations": recommendations}
 
@@ -653,18 +1064,23 @@ def main():
     ap.add_argument("--refresh", action="store_true")
     args = ap.parse_args()
 
-    fpl, rows = load_data(refresh=args.refresh)
+    fpl, rows, odds_rows, prev_rows = load_data(refresh=args.refresh)
     by_id, by_name, name_to_id = team_maps(fpl)
-    matches = parse_matches(rows, name_to_id)
+    matches = supplement_with_fpl(parse_matches(rows, name_to_id), fpl, by_id)
     fixtures = upcoming_fixtures(fpl)
 
     if args.backtest:
         r = backtest(matches, by_id.keys())
         print(f"Backtest: {r['matches']} maç, isabet %{r['accuracy']:.1f}, "
               f"log-loss {r['logloss']:.3f} (rastgele ≈ 1.099)")
+        vb = value_backtest(matches, by_id.keys())
+        print(f"Value testi (kapanış oranı, edge≥%5): {vb['total_bets']} bahis, "
+              f"kar {vb['total_profit']:+.2f} birim, ROI %{vb['roi']:+.1f}")
         return
 
     pred = Predictor(by_id.keys()).fit(matches)
+    pred.set_injuries(injury_report(fpl.get("players", []), by_id.keys()))
+    odds_map = parse_odds(odds_rows, name_to_id)
     print(f"Model eğitildi: {len(matches)} maç\n")
 
     if args.elo:

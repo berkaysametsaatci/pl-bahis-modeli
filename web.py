@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """
-Premier Lig Bahis Modeli v3 — profesyonel web arayüzü.
+Premier Lig Bahis Modeli v4 — profesyonel web arayüzü.
 
 Sayfalar:
-  /                          -> haftanın önerileri + fikstür + Elo tablosu
-  /mac/<ev_id>/<dep_id>      -> maç detayı: market tahtası + form analizi
+  /                          -> value fırsatları, öneriler, fikstür,
+                                puan durumu, Elo tablosu, strateji testi
+  /mac/<ev_id>/<dep_id>      -> maç detayı: market tahtası, oran/value,
+                                sakatlıklar, H2H, hava, kupon + Kelly
   /api/elo, /api/predict     -> JSON
   /refresh                   -> veriyi yeniler
 
@@ -22,19 +24,49 @@ import model as M
 app = Flask(__name__)
 
 _state = {"pred": None, "by_id": None, "by_name": None, "matches": [],
-          "fixtures": [], "trained_at": None}
+          "fixtures": [], "odds": {}, "h2h": {}, "injuries": {},
+          "table": [], "backtest": None, "value_bt": None, "trained_at": None}
 _lock = threading.Lock()
 
 
+def compute_table(matches, by_id):
+    table = {t: {"o": 0, "g": 0, "b": 0, "m": 0, "gf": 0, "ga": 0, "p": 0}
+             for t in by_id}
+    for m in matches:
+        h, a = table[m["home"]], table[m["away"]]
+        h["o"] += 1; a["o"] += 1
+        h["gf"] += m["hg"]; h["ga"] += m["ag"]
+        a["gf"] += m["ag"]; a["ga"] += m["hg"]
+        if m["hg"] > m["ag"]:
+            h["g"] += 1; h["p"] += 3; a["m"] += 1
+        elif m["hg"] == m["ag"]:
+            h["b"] += 1; a["b"] += 1; h["p"] += 1; a["p"] += 1
+        else:
+            a["g"] += 1; a["p"] += 3; h["m"] += 1
+    order = sorted(table, key=lambda t: (-table[t]["p"],
+                                         -(table[t]["gf"] - table[t]["ga"]),
+                                         -table[t]["gf"]))
+    return [{"name": by_id[t], **table[t],
+             "av": table[t]["gf"] - table[t]["ga"]} for t in order]
+
+
 def train(refresh=False):
-    fpl, rows = M.load_data(refresh=refresh)
+    fpl, rows, odds_rows, prev_rows = M.load_data(refresh=refresh)
     by_id, by_name, name_to_id = M.team_maps(fpl)
-    matches = M.parse_matches(rows, name_to_id)
+    matches = M.supplement_with_fpl(M.parse_matches(rows, name_to_id), fpl, by_id)
     pred = M.Predictor(by_id.keys()).fit(matches)
+    injuries = M.injury_report(fpl.get("players", []), by_id.keys())
+    pred.set_injuries(injuries)
     with _lock:
-        _state.update(pred=pred, by_id=by_id, by_name=by_name, matches=matches,
-                      fixtures=M.upcoming_fixtures(fpl),
-                      trained_at=datetime.now(timezone.utc))
+        _state.update(
+            pred=pred, by_id=by_id, by_name=by_name, matches=matches,
+            fixtures=M.upcoming_fixtures(fpl),
+            odds=M.parse_odds(odds_rows, name_to_id),
+            h2h=M.parse_h2h(prev_rows, matches, name_to_id),
+            injuries=injuries, table=compute_table(matches, by_id),
+            backtest=M.backtest(matches, by_id.keys()),
+            value_bt=M.value_backtest(matches, by_id.keys()),
+            trained_at=datetime.now(timezone.utc))
     return _state
 
 
@@ -127,6 +159,7 @@ CSS = """
   .picks { display:grid; grid-template-columns:repeat(auto-fill,minmax(215px,1fr)); gap:10px; margin-top:10px; }
   .pick { background:var(--card); border:1px solid var(--line); border-top:3px solid var(--gold);
           border-radius:10px; padding:12px 14px; box-shadow:0 1px 4px rgba(20,32,26,.06); }
+  .pick.value { border-top-color:#1d7a4f; background:#f4faf5; }
   .pick .match { font-size:11px; color:var(--mut); text-transform:uppercase; letter-spacing:.5px; }
   .pick .market { font-family:Georgia,serif; font-size:17px; margin:3px 0; }
   .pick .meta { font-size:12.5px; font-variant-numeric:tabular-nums; }
@@ -135,17 +168,27 @@ CSS = """
   .b-strong { background:var(--green); color:#f3ead3; }
   .b-mid { background:#efe6cf; color:var(--gold2); border:1px solid var(--gold); }
   .b-weak { background:#f0f0ea; color:var(--mut); border:1px solid var(--line); }
+  .b-value { background:#1d7a4f; color:#fff; }
   .mkt { width:100%; }
   .mkt td.bar-cell { width:34%; }
   .pbar { height:7px; background:#eef1ea; border-radius:4px; overflow:hidden; }
   .pbar i { display:block; height:100%; background:var(--green); }
   tr.rec td { background:#fbf6e7; }
   tr.rec td:first-child { border-left:3px solid var(--gold); }
+  tr.val td { background:#eef7f0; }
+  tr.val td:first-child { border-left:3px solid #1d7a4f; }
   .group-title { font-family:Georgia,serif; font-size:16px; margin:16px 0 6px; color:var(--green); }
   .mini { display:flex; gap:8px; flex-wrap:wrap; margin-top:9px; }
   .mini > span { background:#f4f2ea; border:1px solid var(--line); border-radius:8px;
                padding:4px 9px; font-size:12px; font-variant-numeric:tabular-nums; }
   .mini b { color:var(--green); }
+  .warn { color:#b0483e; font-size:12px; margin-top:6px; }
+  .coupon { position:sticky; bottom:10px; background:var(--green); color:#f3ead3;
+            border-radius:12px; padding:12px 16px; margin-top:14px; font-size:13px;
+            box-shadow:0 4px 14px rgba(11,61,46,.35); }
+  .coupon b { color:#fff; }
+  input[type=number] { width:90px; padding:5px 7px; border:1px solid var(--line);
+            border-radius:6px; font-size:13px; font-variant-numeric:tabular-nums; }
   footer { max-width:980px; margin:0 auto; padding:0 14px 32px; font-size:12px; color:var(--mut); }
 """
 
@@ -156,18 +199,38 @@ HOME = """
 <title>Premier Lig Bahis Modeli</title><style>""" + CSS + """</style></head><body>
 <header>
   <h1>Premier Lig <i>Bahis Modeli</i></h1>
-  <p>Elo gücü · son 10 maç formu · xG Poisson · korner ve ilk yarı marketleri</p>
+  <p>Elo gücü · son 10 maç formu · xG Poisson · canlı oran value analizi · sakatlık düzeltmesi</p>
   <div class="strip">
     <span>Eğitim: <b>{{ train_matches }} maç</b></span>
-    <span>Backtest isabeti: <b>%54.3</b></span>
-    <span>Log-loss: <b>0.987</b></span>
+    <span>Backtest isabeti: <b>%{{ "%.1f"|format(bt.accuracy) }}</b></span>
+    <span>Log-loss: <b>{{ "%.3f"|format(bt.logloss) }}</b></span>
+    <span>Value stratejisi ROI: <b>%{{ "%+.1f"|format(vb.roi) }}</b> ({{ vb.total_bets }} bahis)</span>
     <span>Son güncelleme: <b>{{ trained_at }}</b></span>
   </div>
 </header>
 <main>
+  <h2>Value Fırsatları<span class="rule"></span></h2>
+  <p class="sub">Şirket oranının (en iyi oran) modelin adil oranının üzerinde olduğu seçimler.
+  EV, birim bahis başına beklenen getiridir; Kelly, kasa yüzdesi önerisidir (çeyrek Kelly güvenli taraftır).</p>
+  {% if value_picks %}
+  <div class="picks">
+    {% for pk in value_picks %}
+    <div class="pick value">
+      <div class="match"><a href="/mac/{{ pk.home_id }}/{{ pk.away_id }}">{{ pk.home }} – {{ pk.away }}</a> · {{ pk.when }}</div>
+      <div class="market">{{ pk.market }}</div>
+      <div class="meta">Model <b>{{ pct(pk.p) }}</b> · adil <b>{{ pk.fair }}</b> · oran <b>{{ pk.price }}</b><br>
+      EV <b>%{{ "%+.1f"|format(pk.ev * 100) }}</b> · Kelly %{{ "%.1f"|format(pk.quarter_kelly * 100) }}
+      <span class="badge b-value">VALUE</span></div>
+    </div>
+    {% endfor %}
+  </div>
+  {% else %}
+  <div class="card">Bu haftanın oranları henüz yayınlanmadı ya da model hiçbir seçimde %5 üzeri değer görmüyor.
+  Oranlar güncellenince bu bölüm otomatik dolar.</div>
+  {% endif %}
+
   <h2>Haftanın Önerileri<span class="rule"></span></h2>
-  <p class="sub">Modelin bu hafta en yüksek olasılık verdiği seçimler. "Adil oran", model olasılığının
-  karşılığıdır; bahis şirketinin oranı bunun üzerindeyse model açısından değer (value) vardır.</p>
+  <p class="sub">Modelin bu hafta en yüksek olasılık verdiği seçimler (adil oran = 1/olasılık).</p>
   <div class="picks">
     {% for pk in top_picks %}
     <div class="pick">
@@ -184,10 +247,11 @@ HOME = """
   <div class="card">
     <div class="when">{{ m.when }}</div>
     <div class="teams"><a href="/mac/{{ m.home_id }}/{{ m.away_id }}">{{ m.home }} – {{ m.away }}</a>
-      <span class="fav">Favori: {{ m.fav }}</span></div>
+      <span class="fav">Favori: {{ m.fav }}</span>
+      {% if m.has_value %}<span class="badge b-value">VALUE VAR</span>{% endif %}</div>
     <div class="nums">Elo <b>{{ "%.0f"|format(m.elo_home) }}</b> – <b>{{ "%.0f"|format(m.elo_away) }}</b>
       · Beklenen gol <b>{{ "%.2f"|format(m.xg_home) }} – {{ "%.2f"|format(m.xg_away) }}</b>
-      · Beklenen korner <b>{{ "%.1f"|format(m.corners_total) }}</b></div>
+      · Korner <b>{{ "%.1f"|format(m.corners_total) }}</b> · Kart <b>{{ "%.1f"|format(m.cards_total) }}</b></div>
     <div class="bar">
       <div class="h" style="width:{{ m.p_home * 100 }}%"></div>
       <div class="d" style="width:{{ m.p_draw * 100 }}%"></div>
@@ -199,14 +263,29 @@ HOME = """
       <span>{{ r.market }} <b>{{ pct(r.p) }}</b> · {{ r.fair_odds }}</span>
       {% endfor %}
     </div>
+    {% if m.absentees %}<div class="warn">⚠ Eksikler: {{ m.absentees }}</div>{% endif %}
     <div class="scores">Skorlar: {% for s in m.top_scores %}{{ s[0] }}-{{ s[1] }} ({{ pct(s[2]) }}){% if not loop.last %}, {% endif %}{% endfor %}
       · KG Var {{ pct(m.btts) }} · 2.5 Üst {{ pct(m.over25) }}</div>
   </div>
   {% endfor %}
 
+  <h2>Puan Durumu<span class="rule"></span></h2>
+  <div class="card">
+    <table>
+      <tr><th>#</th><th>Takım</th><th class="r">O</th><th class="r">G</th><th class="r">B</th>
+          <th class="r">M</th><th class="r">Gol</th><th class="r">AV</th><th class="r">Puan</th></tr>
+      {% for r in table %}
+      <tr><td>{{ loop.index }}</td><td>{{ r.name }}</td>
+          <td class="r">{{ r.o }}</td><td class="r">{{ r.g }}</td><td class="r">{{ r.b }}</td>
+          <td class="r">{{ r.m }}</td><td class="r">{{ r.gf }}-{{ r.ga }}</td>
+          <td class="r">{{ "%+d"|format(r.av) }}</td><td class="r elo">{{ r.p }}</td></tr>
+      {% endfor %}
+    </table>
+  </div>
+
   <h2>Elo Güç Tablosu<span class="rule"></span></h2>
   <p class="sub">Herkes sezona 1500 Elo ile başladı; güçlü zayıfı yenerse az, zayıf güçlüyü yenerse çok puan alır.
-  Trend sütunu son 5 maçtaki Elo değişimidir.</p>
+  Trend sütunu son 5 maçtaki Elo değişimidir. Elo, puan tablosundan farklıdır: rakip gücünü ve gol farkını da tartar.</p>
   <div class="card">
     <table>
       <tr><th>#</th><th>Takım</th><th class="r">Elo</th><th class="r">Trend</th><th>Son 10</th>
@@ -221,9 +300,17 @@ HOME = """
       {% endfor %}
     </table>
   </div>
+
+  <h2>Strateji Testi<span class="rule"></span></h2>
+  <div class="card">
+    <p style="margin:0">Son {{ vb.weeks }} haftada, kapanış oranlarına karşı modelin %5 üzeri değer gördüğü
+    her seçime 1 birim oynansaydı: <b>{{ vb.total_bets }} bahis</b>,
+    <b>{{ "%+.2f"|format(vb.total_profit) }} birim</b> kâr/zarar, ROI <b>%{{ "%+.1f"|format(vb.roi) }}</b>
+    (MS: {{ vb.bets }} bahis, {{ "%+.2f"|format(vb.profit) }}; Alt/Üst: {{ vb.bets_ou }} bahis, {{ "%+.2f"|format(vb.profit_ou) }}).</p>
+    <p class="scores">Not: {{ vb.total_bets }} bahis küçük bir örneklemdir; geçmiş ROI gelecek kazancı garanti etmez.</p>
+  </div>
 </main>
-<footer>Olasılıklar model tahminidir; adil oranla karşılaştırılmadan value yorumu yapılmamalıdır.
-Hiçbir model kazancı garanti etmez. · <a href="/refresh">Veriyi yenile</a></footer>
+<footer>Olasılıklar model tahminidir; hiçbir model kazancı garanti etmez. · <a href="/refresh">Veriyi yenile</a></footer>
 </body></html>
 """
 
@@ -238,8 +325,9 @@ DETAIL = """
   <div class="strip">
     <span>Elo: <b>{{ "%.0f"|format(p.elo.home_rating) }} – {{ "%.0f"|format(p.elo.away_rating) }}</b></span>
     <span>Beklenen gol: <b>{{ "%.2f"|format(p.xg_home) }} – {{ "%.2f"|format(p.xg_away) }}</b></span>
-    <span>İY beklenen gol: <b>{{ "%.2f"|format(ht.home) }} – {{ "%.2f"|format(ht.away) }}</b></span>
-    <span>Beklenen korner: <b>{{ "%.1f"|format(corners.expected_home) }} – {{ "%.1f"|format(corners.expected_away) }}</b></span>
+    <span>Korner: <b>{{ "%.1f"|format(corners.expected_home) }} – {{ "%.1f"|format(corners.expected_away) }}</b></span>
+    <span>Kart: <b>{{ "%.1f"|format(cards.expected_total) }}</b></span>
+    <span>Şut: <b>{{ "%.1f"|format(shots.expected_total) }}</b></span>
   </div>
 </header>
 <main>
@@ -253,18 +341,41 @@ DETAIL = """
     <div class="nums">1 <b>{{ pct(p.p_home) }}</b> · X <b>{{ pct(p.p_draw) }}</b> · 2 <b>{{ pct(p.p_away) }}</b>
       · adil oranlar {{ fair(p.p_home) }} / {{ fair(p.p_draw) }} / {{ fair(p.p_away) }}</div>
     <div class="scores">Model kırılımı — Poisson: {{ pct(p.poisson.p_home) }}/{{ pct(p.poisson.p_draw) }}/{{ pct(p.poisson.p_away) }}
-      · Elo: {{ pct(p.elo.p_home) }}/{{ pct(p.elo.p_draw) }}/{{ pct(p.elo.p_away) }} (karışım %70/%30)</div>
-    <div class="mini">
+      · Elo: {{ pct(p.elo.p_home) }}/{{ pct(p.elo.p_draw) }}/{{ pct(p.elo.p_away) }} (karışım %70/%30, sakatlık düzeltmeli)</div>
+    <div class="mini" id="recs">
       {% for r in recommendations %}
-      <span>★ {{ r.market }} <b>{{ pct(r.p) }}</b> · adil {{ r.fair_odds }}
-        <span class="badge {{ r.badge_class }}">{{ r.confidence }}</span></span>
+      <span><label><input type="checkbox" class="pick-box" data-p="{{ r.p }}" data-name="{{ r.market }}">
+      ★ {{ r.market }} <b>{{ pct(r.p) }}</b> · adil {{ r.fair_odds }}
+      <span class="badge {{ r.badge_class }}">{{ r.confidence }}</span></label></span>
       {% endfor %}
     </div>
+    <div class="coupon" id="coupon" style="display:none"></div>
   </div>
 
+  {% if value_rows %}
+  <h2>Oran &amp; Value<span class="rule"></span></h2>
+  <div class="card" style="padding:6px 14px">
+    <table class="mkt">
+      <tr><th>Seçim</th><th class="r">Model</th><th class="r">Adil</th><th class="r">Ort. oran</th>
+          <th class="r">En iyi</th><th class="r">EV</th><th class="r">Çeyrek Kelly</th></tr>
+      {% for v in value_rows %}
+      <tr class="{{ 'val' if v.is_value else '' }}">
+        <td>{{ v.market }}{% if v.is_value %} <span class="badge b-value">VALUE</span>{% endif %}</td>
+        <td class="r">{{ pct(v.p) }}</td><td class="r">{{ v.fair }}</td>
+        <td class="r">{{ v.avg_odds or "—" }}</td><td class="r">{{ v.max_odds or "—" }}</td>
+        <td class="r {{ 'up' if v.ev > 0 else 'down' }}">%{{ "%+.1f"|format(v.ev * 100) }}</td>
+        <td class="r">%{{ "%.1f"|format(v.quarter_kelly * 100) }}</td></tr>
+      {% endfor %}
+    </table>
+    <p class="scores" style="padding:6px 2px">Kendi oranını dene:
+      olasılık <input type="number" id="kp" step="0.1" min="1" max="99" placeholder="örn. 62"> %
+      oran <input type="number" id="ko" step="0.01" min="1.01" placeholder="örn. 1.85">
+      <span id="kout" class="nums"></span></p>
+  </div>
+  {% endif %}
+
   <h2>Market Tahtası<span class="rule"></span></h2>
-  <p class="sub">Altın çizgili satırlar modelin bu maçtaki önerileridir. Adil oran = 1/olasılık;
-  şirket oranı adil oranın üzerindeyse model açısından değer vardır.</p>
+  <p class="sub">Altın çizgili satırlar modelin önerileridir. Adil oran = 1/olasılık.</p>
   {% for g in groups %}
   <div class="group-title">{{ g.title }}</div>
   <div class="card" style="padding:6px 14px">
@@ -280,6 +391,43 @@ DETAIL = """
     </table>
   </div>
   {% endfor %}
+
+  <h2>Maç Bağlamı<span class="rule"></span></h2>
+  <div class="grid">
+    <div class="card">
+      <div class="teams">Sakatlıklar &amp; Eksikler</div>
+      {% for t in teams %}
+      <p style="margin:8px 0 2px"><b>{{ t.name }}</b></p>
+      {% if t.absentees %}
+      <table>
+        {% for a in t.absentees %}
+        <tr><td>{{ a.name }}</td><td class="r">%{{ a.chance }}</td>
+            <td class="scores">{{ a.news }}</td></tr>
+        {% endfor %}
+      </table>
+      {% else %}<p class="scores">Düzenli oynayanlarda eksik yok.</p>{% endif %}
+      {% endfor %}
+      <p class="scores">Yüzde, oyuncunun oynama ihtimalidir; model beklenen golü buna göre düzeltir.</p>
+    </div>
+    <div class="card">
+      <div class="teams">Dinlenme · Hakem · Hava</div>
+      <table>
+        <tr><td>{{ home }} dinlenme</td><td class="r">{{ rest_h.rest_days }} gün (son 14 günde {{ rest_h.last14 }} maç)</td></tr>
+        <tr><td>{{ away }} dinlenme</td><td class="r">{{ rest_a.rest_days }} gün (son 14 günde {{ rest_a.last14 }} maç)</td></tr>
+        <tr><td>Hakem</td><td class="r">{{ referee.name or "henüz belli değil" }}{% if referee.info %} · maç başı {{ "%.1f"|format(referee.info.avg_cards) }} kart ({{ referee.info.matches }} maç){% endif %}</td></tr>
+        <tr><td>Hava (maç saati)</td><td class="r">{% if weather %}{{ weather.temp }}°C · rüzgar {{ weather.wind }} m/s{% if weather.precip is not none %} · yağış {{ weather.precip }} mm{% endif %}{% else %}tahmin yok{% endif %}</td></tr>
+      </table>
+      <div class="teams" style="margin-top:12px">Son Karşılaşmalar</div>
+      {% if h2h %}
+      <table>
+        {% for g in h2h %}
+        <tr><td>{{ g.date }}</td><td>{{ g.home_name }} – {{ g.away_name }}</td>
+            <td class="r"><b>{{ g.hg }}-{{ g.ag }}</b></td></tr>
+        {% endfor %}
+      </table>
+      {% else %}<p class="scores">Kayıtlı karşılaşma yok.</p>{% endif %}
+    </div>
+  </div>
 
   <h2>Son 10 Maç Analizi<span class="rule"></span></h2>
   <div class="grid">
@@ -305,6 +453,24 @@ DETAIL = """
   </div>
 </main>
 <footer>Olasılıklar model tahminidir; hiçbir model kazancı garanti etmez.</footer>
+<script>
+function updCoupon(){
+  var boxes=document.querySelectorAll('.pick-box:checked'), el=document.getElementById('coupon');
+  if(!boxes.length){el.style.display='none';return;}
+  var p=1,names=[];
+  boxes.forEach(function(b){p*=parseFloat(b.dataset.p);names.push(b.dataset.name);});
+  el.style.display='block';
+  el.innerHTML='Kupon: <b>'+names.join(' + ')+'</b><br>Kombine olasılık: <b>%'+(p*100).toFixed(1)+'</b> · Adil oran: <b>'+(1/p).toFixed(2)+'</b> <span style="opacity:.8">(seçimler bağımsız varsayıldı)</span>';
+}
+document.querySelectorAll('.pick-box').forEach(function(b){b.addEventListener('change',updCoupon);});
+function updKelly(){
+  var p=parseFloat(document.getElementById('kp').value)/100, o=parseFloat(document.getElementById('ko').value), out=document.getElementById('kout');
+  if(!p||!o||o<=1){out.textContent='';return;}
+  var ev=p*o-1, k=Math.max(0,ev/(o-1));
+  out.innerHTML=' → EV <b>%'+(ev*100).toFixed(1)+'</b> · Çeyrek Kelly: kasanın <b>%'+(k*25).toFixed(1)+'</b>\'i';
+}
+['kp','ko'].forEach(function(id){var e=document.getElementById(id); if(e) e.addEventListener('input',updKelly);});
+</script>
 </body></html>
 """
 
@@ -355,6 +521,17 @@ def market_groups(mk):
     for line in (7.5, 8.5, 9.5, 10.5, 11.5, 12.5):
         corner_rows += pair(f"Korner {line}", f"Korner Üst {line}", f"Korner Alt {line}")
     groups.append({"title": "Korner", "rows": corner_rows})
+    card_rows = []
+    for line in (2.5, 3.5, 4.5, 5.5, 6.5):
+        card_rows += pair(f"Kart {line}", f"Kart Üst {line}", f"Kart Alt {line}")
+    groups.append({"title": "Kart", "rows": card_rows})
+    shot_rows = []
+    for line in (19.5, 21.5, 23.5, 25.5, 27.5):
+        shot_rows += pair(f"Şut {line}", f"Şut Üst {line}", f"Şut Alt {line}")
+    for k in sorted(m):
+        if k.startswith("Ev Şut Üst") or k.startswith("Dep Şut Üst"):
+            shot_rows.append(row(k))
+    groups.append({"title": "Şut", "rows": shot_rows})
     combo_keys = ["1 & Üst 2.5", "2 & Üst 2.5", "1 & KG Var", "2 & KG Var",
                   "KG Var & Üst 2.5", "1X & Alt 3.5", "X2 & Alt 3.5"]
     combo_rows = [row(k) for k in combo_keys]
@@ -367,6 +544,16 @@ def market_groups(mk):
         ah_rows.append(row(f"AH Ev {line:+.1f}"))
     groups.append({"title": "Asya Handikap (Ev)", "rows": ah_rows})
     return groups
+
+
+def absentee_summary(injuries, home_id, away_id, by_id):
+    parts = []
+    for tid in (home_id, away_id):
+        names = [a["name"] for a in injuries.get(tid, {}).get("absentees", [])
+                 if a["chance"] < 75][:3]
+        if names:
+            parts.append(f"{by_id[tid]}: {', '.join(names)}")
+    return " · ".join(parts)
 
 
 @app.route("/")
@@ -382,27 +569,42 @@ def index():
                           "chips": form_chips(f["form"]), "xg_diff": f["xg_diff"],
                           "ppg": f["ppg"]})
     gw_fixtures = M.next_gameweek(s["fixtures"])
-    cards, all_picks = [], []
+    cards, all_picks, value_picks = [], [], []
     for f in gw_fixtures:
-        mk = M.markets(pred, f["home"], f["away"])
+        odds = s["odds"].get((f["home"], f["away"]))
+        mk = M.markets(pred, f["home"], f["away"], odds=odds)
         p = mk["prediction"]
         fav = max((p["p_home"], by_id[f["home"]]), (p["p_draw"], "Beraberlik"),
                   (p["p_away"], by_id[f["away"]]))[1]
         recs = enrich_recs(mk["recommendations"])
+        vrows = M.value_rows(mk, odds)
+        has_value = any(v["is_value"] for v in vrows)
         cards.append({**p, "home": by_id[f["home"]], "away": by_id[f["away"]],
                       "home_id": f["home"], "away_id": f["away"],
                       "elo_home": p["elo"]["home_rating"],
                       "elo_away": p["elo"]["away_rating"],
                       "corners_total": mk["corners"]["expected_total"],
-                      "recommendations": recs,
+                      "cards_total": mk["cards"]["expected_total"],
+                      "recommendations": recs, "has_value": has_value,
+                      "absentees": absentee_summary(s["injuries"], f["home"],
+                                                    f["away"], by_id),
                       "when": M.fmt_kickoff(f["kickoff"]), "fav": fav})
         for r in recs:
             all_picks.append({**r, "home": by_id[f["home"]], "away": by_id[f["away"]],
                               "home_id": f["home"], "away_id": f["away"],
                               "when": M.fmt_kickoff(f["kickoff"])})
+        for v in vrows:
+            if v["is_value"]:
+                value_picks.append({**v, "home": by_id[f["home"]],
+                                    "away": by_id[f["away"]],
+                                    "home_id": f["home"], "away_id": f["away"],
+                                    "when": M.fmt_kickoff(f["kickoff"])})
     top_picks = sorted(all_picks, key=lambda r: -r["p"])[:8]
+    value_picks = sorted(value_picks, key=lambda v: -v["ev"])[:8]
     return render_template_string(
         HOME, elo_table=elo_table, matches=cards, top_picks=top_picks,
+        value_picks=value_picks, table=s["table"], bt=s["backtest"],
+        vb=s["value_bt"],
         gw=gw_fixtures[0]["gw"] if gw_fixtures else "-",
         train_matches=len(matches),
         trained_at=s["trained_at"].astimezone().strftime("%d.%m %H:%M"), pct=pct)
@@ -415,14 +617,16 @@ def detail(home_id, away_id):
     pred, by_id, matches = s["pred"], s["by_id"], s["matches"]
     if home_id not in by_id or away_id not in by_id:
         return redirect(url_for("index"))
-    mk = M.markets(pred, home_id, away_id)
+    odds = s["odds"].get((home_id, away_id))
+    mk = M.markets(pred, home_id, away_id, odds=odds)
     p = mk["prediction"]
     fav = max((p["p_home"], by_id[home_id]), (p["p_draw"], "Beraberlik"),
               (p["p_away"], by_id[away_id]))[1]
-    when = ""
+    when, kickoff = "", None
     for f in s["fixtures"]:
         if f["home"] == home_id and f["away"] == away_id:
             when = M.fmt_kickoff(f["kickoff"])
+            kickoff = f["kickoff"]
             break
     teams = []
     for tid, venue, label in [(home_id, "home", "Evde"), (away_id, "away", "Deplasmanda")]:
@@ -430,12 +634,22 @@ def detail(home_id, away_id):
         fv = M.team_form(matches, tid, venue=venue)
         teams.append({"name": by_id[tid], "chips": form_chips(fa["form"]),
                       "spark": sparkline(pred, tid),
+                      "absentees": s["injuries"].get(tid, {}).get("absentees", []),
                       "all": fa, "venue": fv, "venue_label": label})
+    h2h_key = tuple(sorted((home_id, away_id)))
+    h2h = [{"home_name": by_id[g["home"]], "away_name": by_id[g["away"]],
+            "hg": g["hg"], "ag": g["ag"], "date": g["date"]}
+           for g in s["h2h"].get(h2h_key, [])][-5:][::-1]
+    weather = M.fetch_weather(by_id[home_id], kickoff) if kickoff else None
     return render_template_string(
         DETAIL, home=by_id[home_id], away=by_id[away_id], p=p, fav=fav,
         when=when, teams=teams, groups=market_groups(mk),
         recommendations=enrich_recs(mk["recommendations"]),
-        corners=mk["corners"], ht=mk["ht_expected"],
+        corners=mk["corners"], cards=mk["cards"], shots=mk["shots"],
+        ht=mk["ht_expected"], value_rows=M.value_rows(mk, odds),
+        referee=mk["referee"], h2h=h2h, weather=weather,
+        rest_h=M.rest_info(matches, home_id, kickoff) if kickoff else {"rest_days": "—", "last14": 0},
+        rest_a=M.rest_info(matches, away_id, kickoff) if kickoff else {"rest_days": "—", "last14": 0},
         pct=pct, num=num, fair=M.fair_odds)
 
 
@@ -457,11 +671,14 @@ def api_predict():
     if h is None or a is None:
         return jsonify({"error": "Takım bulunamadı",
                         "teams": list(s["by_id"].values())}), 400
-    mk = M.markets(s["pred"], h, a)
+    odds = s["odds"].get((h, a))
+    mk = M.markets(s["pred"], h, a, odds=odds)
     return jsonify({"home": s["by_id"][h], "away": s["by_id"][a],
                     **mk["prediction"], "markets": mk["markets"],
                     "recommendations": mk["recommendations"],
-                    "corners": mk["corners"], "ht_expected": mk["ht_expected"],
+                    "value": M.value_rows(mk, odds),
+                    "corners": mk["corners"], "cards": mk["cards"],
+                    "shots": mk["shots"], "ht_expected": mk["ht_expected"],
                     "form_home": M.team_form(s["matches"], h),
                     "form_away": M.team_form(s["matches"], a)})
 

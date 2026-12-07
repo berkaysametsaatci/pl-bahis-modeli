@@ -1,7 +1,7 @@
-# Premier Lig Bahis Modeli v3
+# Premier Lig Bahis Modeli v4
 
 Premier Lig verisiyle çalışan, profesyonel bahisçiler için tasarlanmış
-tahmin ve market öneri sistemi.
+tahmin, market öneri ve value analiz sistemi.
 Canlı adres: https://pl-bahis-modeli.onrender.com
 
 ## Modelin katmanları
@@ -16,35 +16,31 @@ Canlı adres: https://pl-bahis-modeli.onrender.com
    beklenen gol ve skor olasılıkları (Dixon-Coles düzeltmesi).
 4. **İlk yarı modeli:** Takım bazında ilk yarı gol paylarından İY 1/X/2,
    İY 0.5/1.5/2.5 alt-üst ve İY/MS kombineleri.
-5. **Korner modeli:** Korner hücum/savunma güçleri + negatif binom
-   dağılımıyla 7.5–12.5 korner alt/üst marketleri.
+5. **Korner / kart / şut modelleri:** Hücum-savunma güçleri + negatif
+   binom dağılımıyla alt/üst marketleri; kartlarda hakem faktörü.
+6. **Sakatlık düzeltmesi:** FPL oyuncu verisinden (oynama ihtimali,
+   xG/xA katkısı) kadro gücü kaybı hesaplanır, beklenen gol düzeltilir.
+7. **Value analizi:** Canlı şirket oranlarıyla model olasılığı
+   karşılaştırılır; EV ve Kelly kasa önerisi hesaplanır.
 
 Nihai 1/X/2 olasılığı Poisson (%70) ile Elo beklentisinin (%30)
 karışımıdır; ağırlık geriye dönük testle seçildi.
 
-## Market önerileri ve adil oran
+## Veri (tamamı ücretsiz)
 
-Her maç için model; MS, çifte şans, gol alt/üst (0.5–4.5), KG,
-takım golleri, İY marketleri, korner, Asya handikapı, İY/MS ve
-kombineler (örn. 1 & Üst 2.5) dahil tüm marketlerin olasılığını ve
-**adil oranını** (1/olasılık) hesaplar. Eşik üstü seçimler
-GÜÇLÜ/ORTA güven etiketiyle önerilir; ana sayfada haftanın en güçlü
-8 önerisi listelenir. Şirket oranı adil oranın üzerindeyse model
-açısından değer (value) vardır.
+- football-data.co.uk: sonuçlar, İY skorları, xG, şut, korner, kart,
+  hakem, kapanış oranları + fixtures.csv ile güncel oranlar
+- Fantasy Premier League API: fikstür, oyuncu sakatlık/haber verisi
+- met.no: maç saati hava tahmini
+- Geçen sezon CSV'si: ikili karşılaşma geçmişi (H2H)
 
-## Veri
+Veri 6 saatte bir otomatik yenilenir. Puan durumu tablosu sitededir.
 
-- football-data.co.uk (E0.csv): sonuçlar, İY skorları, xG, şut, korner, oranlar
-- Fantasy Premier League API: güncel fikstür
+## Performans (geriye dönük test)
 
-Veri 6 saatte bir otomatik yenilenir.
-
-## Performans (geriye dönük test, son 6 hafta / 70 maç)
-
-- 1/X/2: isabet %54.3, log-loss 0.987 (rastgele ≈ 1.099)
-- İY Üst 0.5: isabet %77.1, log-loss 0.563
-- Alt 3.5: isabet %70.0, log-loss 0.596
-- Korner Üst 9.5: isabet %55.7 (korner doğası gereği gürültülü)
+Son 6 hafta, hafta bazlı ileri test: 1/X/2 isabeti ve log-loss ana
+sayfada güncel haliyle gösterilir. Value stratejisi (kapanış oranına
+karşı %5 üzeri edge) ayrıca test edilir; küçük örneklem uyarısıyla.
 
 ## Kullanım
 
@@ -55,7 +51,7 @@ python3 model.py                       # etkileşimli: fikstürden maç seç
 python3 model.py --all                 # sıradaki haftanın tüm maçları
 python3 model.py --elo                 # Elo güç tablosu
 python3 model.py --match Liverpool Leeds
-python3 model.py --backtest
+python3 model.py --backtest            # model + value stratejisi testi
 python3 model.py --refresh
 python3 web.py                         # web arayüzü (http://localhost:8080)
 ```
@@ -68,6 +64,10 @@ deploy tetikler. Ücretsiz plan boşta uyur, ilk açılış yavaş olabilir.
 
 ## Sınırlar (dürüst not)
 
-- Model gol/xG verisine bakar; sakatlık, kadro, motivasyon yok.
-- Öneriler olasılığa dayanır; value ancak şirket oranıyla karşılaştırınca
-  ortaya çıkar. Hiçbir model kazancı garanti etmez.
+- Sakatlık düzeltmesi FPL "oynama ihtimali" verisine dayanır; kesin
+  kadro bilgisi değildir, etkisi üst sınırlıdır.
+- Oranlar football-data fixtures.csv'den gelir; hafta geçişlerinde
+  bir süre eski haftayı gösterebilir, site yalnızca eşleşen maçlarda
+  value gösterir.
+- Value backtest'i küçük örneklemlidir; geçmiş ROI gelecek kazancı
+  garanti etmez. Hiçbir model kazancı garanti etmez.
