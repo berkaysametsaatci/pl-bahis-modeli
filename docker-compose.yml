@@ -1,0 +1,18 @@
+services:
+  pl-model:
+    build: .
+    # Altare Docker App build desteklemezse imajı bir registry'ye yükleyip
+    # aşağıdaki satırı kullan (build satırını kaldır):
+    # image: ghcr.io/<kullanici>/pl-bahis-modeli:latest
+    ports:
+      - "8080:8080"
+    volumes:
+      - pl-model-data:/app-data
+    environment:
+      - PORT=8080
+      - DATA_DIR=/app-data
+    mem_limit: 512m
+    restart: unless-stopped
+
+volumes:
+  pl-model-data:
