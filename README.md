@@ -1,4 +1,4 @@
-# Premier Lig Bahis Modeli v4
+# Premier Lig Bahis Modeli v5
 
 Premier Lig verisiyle çalışan, profesyonel bahisçiler için tasarlanmış
 tahmin, market öneri ve value analiz sistemi.
@@ -22,6 +22,11 @@ Canlı adres: https://pl-bahis-modeli.onrender.com
    xG/xA katkısı) kadro gücü kaybı hesaplanır, beklenen gol düzeltilir.
 7. **Value analizi:** Canlı şirket oranlarıyla model olasılığı
    karşılaştırılır; EV ve Kelly kasa önerisi hesaplanır.
+8. **Analiz motoru:** Maç detayında her takımın genel son 10 maçı,
+   ev sahibinin evdeki / deplasman takımının deplasmandaki son 10
+   maçı (tarih, rakip, skor, xG, şut, korner), son 5 özetleri,
+   1./2. yarı gol kırılımları ve üst/alt yarı rakiplere karşı
+   performans; ev-deplasman karşılaştırma kartı.
 
 Nihai 1/X/2 olasılığı Poisson (%70) ile Elo beklentisinin (%30)
 karışımıdır; ağırlık geriye dönük testle seçildi.

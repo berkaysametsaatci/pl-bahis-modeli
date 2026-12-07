@@ -46,8 +46,8 @@ def compute_table(matches, by_id):
     order = sorted(table, key=lambda t: (-table[t]["p"],
                                          -(table[t]["gf"] - table[t]["ga"]),
                                          -table[t]["gf"]))
-    return [{"name": by_id[t], **table[t],
-             "av": table[t]["gf"] - table[t]["ga"]} for t in order]
+    return ([{"name": by_id[t], **table[t],
+              "av": table[t]["gf"] - table[t]["ga"]} for t in order], order)
 
 
 def train(refresh=False):
@@ -57,13 +57,14 @@ def train(refresh=False):
     pred = M.Predictor(by_id.keys()).fit(matches)
     injuries = M.injury_report(fpl.get("players", []), by_id.keys())
     pred.set_injuries(injuries)
+    table_rows, table_order = compute_table(matches, by_id)
     with _lock:
         _state.update(
             pred=pred, by_id=by_id, by_name=by_name, matches=matches,
             fixtures=M.upcoming_fixtures(fpl),
             odds=M.parse_odds(odds_rows, name_to_id),
             h2h=M.parse_h2h(prev_rows, matches, name_to_id),
-            injuries=injuries, table=compute_table(matches, by_id),
+            injuries=injuries, table=table_rows, table_order=table_order,
             backtest=M.backtest(matches, by_id.keys()),
             value_bt=M.value_backtest(matches, by_id.keys()),
             trained_at=datetime.now(timezone.utc))
@@ -189,6 +190,19 @@ CSS = """
   .coupon b { color:#fff; }
   input[type=number] { width:90px; padding:5px 7px; border:1px solid var(--line);
             border-radius:6px; font-size:13px; font-variant-numeric:tabular-nums; }
+  .tabs { display:flex; gap:6px; margin:10px 0 8px; flex-wrap:wrap; }
+  .tab-btn { background:#f4f2ea; border:1px solid var(--line); border-radius:16px;
+             padding:4px 12px; font-size:12px; cursor:pointer; font-family:inherit; }
+  .tab-btn.active { background:var(--green); color:#f3ead3; border-color:var(--green); }
+  .tab-pane { display:none; }
+  .tab-pane.active { display:block; }
+  .res { display:inline-block; width:18px; height:18px; line-height:18px; text-align:center;
+         border-radius:4px; color:#fff; font-size:10.5px; font-weight:bold; }
+  .res-G { background:#1d7a4f; } .res-B { background:#a8923f; } .res-M { background:#b0483e; }
+  .sumstrip { display:flex; gap:7px; flex-wrap:wrap; margin:6px 0 10px; }
+  .sumstrip span { background:#fbf6e7; border:1px solid #eadfbe; border-radius:8px;
+                   padding:4px 9px; font-size:12px; font-variant-numeric:tabular-nums; }
+  .sumstrip b { color:var(--green); }
   footer { max-width:980px; margin:0 auto; padding:0 14px 32px; font-size:12px; color:var(--mut); }
 """
 
@@ -429,31 +443,107 @@ DETAIL = """
     </div>
   </div>
 
-  <h2>Son 10 Maç Analizi<span class="rule"></span></h2>
+  <h2>Analiz Motoru<span class="rule"></span></h2>
+  <p class="sub">Ev sahibinin ev performansı ile deplasman takımının deplasman performansı,
+  son 5 ve son 10 maç kırılımlarıyla.</p>
+  <div class="card">
+    <table>
+      <tr><th></th><th class="r">{{ home }} (Evde)</th><th class="r">{{ away }} (Deplasmanda)</th></tr>
+      <tr><td>Son 10: G-B-M</td><td class="r">{{ cmp_h.w }}-{{ cmp_h.d }}-{{ cmp_h.l }}</td><td class="r">{{ cmp_a.w }}-{{ cmp_a.d }}-{{ cmp_a.l }}</td></tr>
+      <tr><td>Puan/maç</td><td class="r">{{ "%.2f"|format(cmp_h.ppg) }}</td><td class="r">{{ "%.2f"|format(cmp_a.ppg) }}</td></tr>
+      <tr><td>Gol (attığı/yediği)</td><td class="r">{{ num(cmp_h.gf) }}/{{ num(cmp_h.ga) }}</td><td class="r">{{ num(cmp_a.gf) }}/{{ num(cmp_a.ga) }}</td></tr>
+      <tr><td>xG (attığı/yediği)</td><td class="r">{{ num(cmp_h.xgf) }}/{{ num(cmp_h.xga) }}</td><td class="r">{{ num(cmp_a.xgf) }}/{{ num(cmp_a.xga) }}</td></tr>
+      <tr><td>KG Var / 2.5 Üst</td><td class="r">{{ pct(cmp_h.btts) }} / {{ pct(cmp_h.over25) }}</td><td class="r">{{ pct(cmp_a.btts) }} / {{ pct(cmp_a.over25) }}</td></tr>
+      <tr><td>Gol yemediği maç</td><td class="r">{{ pct(cmp_h.clean_sheet) }}</td><td class="r">{{ pct(cmp_a.clean_sheet) }}</td></tr>
+      <tr><td>Korner ort.</td><td class="r">{{ num(cmp_h.corners, 1) }}</td><td class="r">{{ num(cmp_a.corners, 1) }}</td></tr>
+    </table>
+  </div>
   <div class="grid">
-    {% for t in teams %}
+    {% for t in analysis %}
     <div class="card">
       <div class="teams">{{ t.name }}</div>
       <div style="margin:6px 0">{{ t.chips|safe }}</div>
-      <div style="margin:4px 0 8px">{{ t.spark|safe }}
-        <span class="scores">Elo seyri (sezon başı 1500)</span></div>
-      <table>
-        <tr><th></th><th class="r">Genel</th><th class="r">{{ t.venue_label }}</th></tr>
-        <tr><td>xG (attığı)</td><td class="r">{{ num(t.all.xg_for) }}</td><td class="r">{{ num(t.venue.xg_for) }}</td></tr>
-        <tr><td>xG (yediği)</td><td class="r">{{ num(t.all.xg_against) }}</td><td class="r">{{ num(t.venue.xg_against) }}</td></tr>
-        <tr><td>Şut</td><td class="r">{{ num(t.all.shots, 1) }}</td><td class="r">{{ num(t.venue.shots, 1) }}</td></tr>
-        <tr><td>İsabetli şut</td><td class="r">{{ num(t.all.sot, 1) }}</td><td class="r">{{ num(t.venue.sot, 1) }}</td></tr>
-        <tr><td>Korner</td><td class="r">{{ num(t.all.corners, 1) }}</td><td class="r">{{ num(t.venue.corners, 1) }}</td></tr>
-        <tr><td>Gol (attığı/yediği)</td><td class="r">{{ num(t.all.goals_for) }}/{{ num(t.all.goals_against) }}</td>
-            <td class="r">{{ num(t.venue.goals_for) }}/{{ num(t.venue.goals_against) }}</td></tr>
-        <tr><td>Puan/maç</td><td class="r">{{ num(t.all.ppg) }}</td><td class="r">{{ num(t.venue.ppg) }}</td></tr>
-      </table>
+      <div style="margin:4px 0 4px">{{ t.spark|safe }} <span class="scores">Elo seyri</span></div>
+      <div class="tabs">
+        <button class="tab-btn active" data-tab="g{{ loop.index }}">Genel Son 10</button>
+        <button class="tab-btn" data-tab="v{{ loop.index }}">{{ t.venue_label }} Son 10</button>
+        <button class="tab-btn" data-tab="k{{ loop.index }}">Kırılımlar</button>
+      </div>
+      <div class="tab-pane active" id="g{{ loop.index }}">
+        <div class="sumstrip">
+          <span>Son 10: <b>{{ t.genel.sum10.w }}G {{ t.genel.sum10.d }}B {{ t.genel.sum10.l }}M</b></span>
+          <span>Puan/maç <b>{{ "%.2f"|format(t.genel.sum10.ppg) }}</b></span>
+          <span>xG <b>{{ num(t.genel.sum10.xgf) }}/{{ num(t.genel.sum10.xga) }}</b></span>
+          <span>KG <b>{{ pct(t.genel.sum10.btts) }}</b></span>
+          <span>Son 5 Puan/maç <b>{{ "%.2f"|format(t.genel.sum5.ppg) }}</b></span>
+        </div>
+        <table>
+          <tr><th>Tarih</th><th>Rakip</th><th></th><th class="r">Skor</th><th class="r">xG</th><th class="r">Şut</th><th class="r">Kor</th></tr>
+          {% for g in t.genel.list %}
+          <tr><td>{{ g.date }}</td><td>{{ g.opp_name }} <span class="scores">({{ g.venue }})</span></td>
+              <td><span class="res res-{{ g.result }}">{{ g.result }}</span></td>
+              <td class="r"><b>{{ g.gf }}-{{ g.ga }}</b></td>
+              <td class="r">{{ num(g.xgf) }}-{{ num(g.xga) }}</td>
+              <td class="r">{{ g.shots if g.shots is not none else "—" }}</td>
+              <td class="r">{{ g.corners if g.corners is not none else "—" }}</td></tr>
+          {% endfor %}
+        </table>
+      </div>
+      <div class="tab-pane" id="v{{ loop.index }}">
+        <div class="sumstrip">
+          <span>Son 10: <b>{{ t.venue.sum10.w }}G {{ t.venue.sum10.d }}B {{ t.venue.sum10.l }}M</b></span>
+          <span>Puan/maç <b>{{ "%.2f"|format(t.venue.sum10.ppg) }}</b></span>
+          <span>xG <b>{{ num(t.venue.sum10.xgf) }}/{{ num(t.venue.sum10.xga) }}</b></span>
+          <span>KG <b>{{ pct(t.venue.sum10.btts) }}</b></span>
+          <span>Son 5 Puan/maç <b>{{ "%.2f"|format(t.venue.sum5.ppg) }}</b></span>
+        </div>
+        <table>
+          <tr><th>Tarih</th><th>Rakip</th><th></th><th class="r">Skor</th><th class="r">xG</th><th class="r">Şut</th><th class="r">Kor</th></tr>
+          {% for g in t.venue.list %}
+          <tr><td>{{ g.date }}</td><td>{{ g.opp_name }}</td>
+              <td><span class="res res-{{ g.result }}">{{ g.result }}</span></td>
+              <td class="r"><b>{{ g.gf }}-{{ g.ga }}</b></td>
+              <td class="r">{{ num(g.xgf) }}-{{ num(g.xga) }}</td>
+              <td class="r">{{ g.shots if g.shots is not none else "—" }}</td>
+              <td class="r">{{ g.corners if g.corners is not none else "—" }}</td></tr>
+          {% endfor %}
+        </table>
+      </div>
+      <div class="tab-pane" id="k{{ loop.index }}">
+        <table>
+          <tr><th>Yarı kırılımı</th><th class="r">Attığı</th><th class="r">Yediği</th></tr>
+          <tr><td>1. yarı (maç başı)</td><td class="r">{{ num(t.halves.h1_for) }}</td><td class="r">{{ num(t.halves.h1_against) }}</td></tr>
+          <tr><td>2. yarı (maç başı)</td><td class="r">{{ num(t.halves.h2_for) }}</td><td class="r">{{ num(t.halves.h2_against) }}</td></tr>
+        </table>
+        <table style="margin-top:10px">
+          <tr><th>Rakip gücü</th><th class="r">G-B-M</th><th class="r">Puan/maç</th><th class="r">xG farkı</th></tr>
+          <tr><td>Üst yarı rakipler</td><td class="r">{{ t.strength.vs_top.w }}-{{ t.strength.vs_top.d }}-{{ t.strength.vs_top.l }}</td>
+              <td class="r">{{ "%.2f"|format(t.strength.vs_top.ppg) }}</td><td class="r">{{ "%+.2f"|format(t.strength.vs_top.xgf - t.strength.vs_top.xga) }}</td></tr>
+          <tr><td>Alt yarı rakipler</td><td class="r">{{ t.strength.vs_bottom.w }}-{{ t.strength.vs_bottom.d }}-{{ t.strength.vs_bottom.l }}</td>
+              <td class="r">{{ "%.2f"|format(t.strength.vs_bottom.ppg) }}</td><td class="r">{{ "%+.2f"|format(t.strength.vs_bottom.xgf - t.strength.vs_bottom.xga) }}</td></tr>
+        </table>
+        <div class="sumstrip" style="margin-top:10px">
+          <span>Gol yemediği <b>{{ pct(t.genel.sum10.clean_sheet) }}</b></span>
+          <span>Gol atamadığı <b>{{ pct(t.genel.sum10.failed_score) }}</b></span>
+          <span>2.5 Üst <b>{{ pct(t.genel.sum10.over25) }}</b></span>
+          <span>Kart ort. <b>{{ num(t.genel.sum10.cards, 1) }}</b></span>
+        </div>
+      </div>
     </div>
     {% endfor %}
   </div>
 </main>
 <footer>Olasılıklar model tahminidir; hiçbir model kazancı garanti etmez.</footer>
 <script>
+document.querySelectorAll('.tab-btn').forEach(function(btn){
+  btn.addEventListener('click', function(){
+    var card = btn.closest('.card');
+    card.querySelectorAll('.tab-btn').forEach(function(b){b.classList.remove('active');});
+    card.querySelectorAll('.tab-pane').forEach(function(p){p.classList.remove('active');});
+    btn.classList.add('active');
+    document.getElementById(btn.dataset.tab).classList.add('active');
+  });
+});
 function updCoupon(){
   var boxes=document.querySelectorAll('.pick-box:checked'), el=document.getElementById('coupon');
   if(!boxes.length){el.style.display='none';return;}
@@ -636,6 +726,26 @@ def detail(home_id, away_id):
                       "spark": sparkline(pred, tid),
                       "absentees": s["injuries"].get(tid, {}).get("absentees", []),
                       "all": fa, "venue": fv, "venue_label": label})
+
+    def named(lst):
+        return [{**g, "opp_name": by_id[g["opponent"]]} for g in lst]
+
+    analysis = []
+    for tid, venue, label in [(home_id, "home", "Evde"), (away_id, "away", "Deplasmanda")]:
+        g10 = M.team_match_list(matches, tid, 10)
+        v10 = M.team_match_list(matches, tid, 10, venue=venue)
+        analysis.append({
+            "name": by_id[tid],
+            "chips": form_chips(M.list_summary(g10)["form"]),
+            "spark": sparkline(pred, tid),
+            "venue_label": label,
+            "genel": {"list": named(g10), "sum10": M.list_summary(g10),
+                      "sum5": M.list_summary(g10[:5])},
+            "venue": {"list": named(v10), "sum10": M.list_summary(v10),
+                      "sum5": M.list_summary(v10[:5])},
+            "halves": M.half_splits(matches, tid),
+            "strength": M.strength_split(matches, tid, s["table_order"]),
+        })
     h2h_key = tuple(sorted((home_id, away_id)))
     h2h = [{"home_name": by_id[g["home"]], "away_name": by_id[g["away"]],
             "hg": g["hg"], "ag": g["ag"], "date": g["date"]}
@@ -644,6 +754,8 @@ def detail(home_id, away_id):
     return render_template_string(
         DETAIL, home=by_id[home_id], away=by_id[away_id], p=p, fav=fav,
         when=when, teams=teams, groups=market_groups(mk),
+        analysis=analysis, cmp_h=analysis[0]["venue"]["sum10"],
+        cmp_a=analysis[1]["venue"]["sum10"],
         recommendations=enrich_recs(mk["recommendations"]),
         corners=mk["corners"], cards=mk["cards"], shots=mk["shots"],
         ht=mk["ht_expected"], value_rows=M.value_rows(mk, odds),

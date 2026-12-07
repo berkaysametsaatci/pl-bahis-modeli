@@ -995,6 +995,116 @@ def markets(pred, home, away, odds=None):
             "recommendations": recommendations}
 
 
+# ------------------------------------------------------- analiz motoru
+def team_match_list(matches, team_id, n=10, venue=None):
+    """Takımın son n maçı (en yeni üstte). venue: None/'home'/'away'."""
+    out = []
+    for m in reversed(matches):
+        if venue == "home" and m["home"] != team_id:
+            continue
+        if venue == "away" and m["away"] != team_id:
+            continue
+        if team_id not in (m["home"], m["away"]):
+            continue
+        home = m["home"] == team_id
+        gf = m["hg"] if home else m["ag"]
+        ga = m["ag"] if home else m["hg"]
+        out.append({
+            "date": m["date"].strftime("%d.%m"),
+            "opponent": m["away"] if home else m["home"],
+            "venue": "Ev" if home else "Dep",
+            "gf": gf, "ga": ga,
+            "result": "G" if gf > ga else ("B" if gf == ga else "M"),
+            "xgf": m["hxg"] if home else m["axg"],
+            "xga": m["axg"] if home else m["hxg"],
+            "shots": m["hs"] if home else m["as"],
+            "sot": m["hst"] if home else m["ast"],
+            "corners": m["hc"] if home else m["ac"],
+            "cards": m["hcards"] if home else m["acards"],
+            "htgf": (m["hthg"] if home else m["htag"]),
+            "htga": (m["htag"] if home else m["hthg"]),
+        })
+        if len(out) >= n:
+            break
+    return out
+
+
+def list_summary(match_list):
+    """Maç listesinin özet istatistikleri."""
+    if not match_list:
+        return None
+    n = len(match_list)
+    def avg(key):
+        vals = [m[key] for m in match_list if m[key] is not None]
+        return sum(vals) / len(vals) if vals else None
+    def rate(fn):
+        return sum(1 for m in match_list if fn(m)) / n
+    return {
+        "matches": n,
+        "w": sum(1 for m in match_list if m["result"] == "G"),
+        "d": sum(1 for m in match_list if m["result"] == "B"),
+        "l": sum(1 for m in match_list if m["result"] == "M"),
+        "gf": avg("gf"), "ga": avg("ga"),
+        "xgf": avg("xgf"), "xga": avg("xga"),
+        "shots": avg("shots"), "corners": avg("corners"), "cards": avg("cards"),
+        "btts": rate(lambda m: m["gf"] >= 1 and m["ga"] >= 1),
+        "over25": rate(lambda m: m["gf"] + m["ga"] >= 3),
+        "clean_sheet": rate(lambda m: m["ga"] == 0),
+        "failed_score": rate(lambda m: m["gf"] == 0),
+        "ppg": sum(3 if m["result"] == "G" else (1 if m["result"] == "B" else 0)
+                   for m in match_list) / n,
+        "form": "".join(m["result"] for m in reversed(match_list)),
+    }
+
+
+def half_splits(matches, team_id):
+    """1. yarı / 2. yarı gol ortalamaları (attığı/yediği)."""
+    ms = [m for m in matches if team_id in (m["home"], m["away"])
+          and m["hthg"] is not None]
+    if not ms:
+        return None
+    def avg(vals):
+        return sum(vals) / len(vals) if vals else None
+    h1f, h1a, h2f, h2a = [], [], [], []
+    for m in ms:
+        home = m["home"] == team_id
+        f1 = m["hthg"] if home else m["htag"]
+        a1 = m["htag"] if home else m["hthg"]
+        f = m["hg"] if home else m["ag"]
+        a = m["ag"] if home else m["hg"]
+        h1f.append(f1); h1a.append(a1); h2f.append(f - f1); h2a.append(a - a1)
+    return {"h1_for": avg(h1f), "h1_against": avg(h1a),
+            "h2_for": avg(h2f), "h2_against": avg(h2a), "matches": len(ms)}
+
+
+def strength_split(matches, team_id, table_order):
+    """Üst yarı / alt yarı rakiplere karşı performans (puan tablosuna göre)."""
+    top = set(table_order[:10])
+    def summary(opps):
+        ms = []
+        for m in matches:
+            if team_id not in (m["home"], m["away"]):
+                continue
+            opp = m["away"] if m["home"] == team_id else m["home"]
+            if opp in opps:
+                ms.append(m)
+        if not ms:
+            return None
+        lst = []
+        for m in ms:
+            home = m["home"] == team_id
+            gf = m["hg"] if home else m["ag"]
+            ga = m["ag"] if home else m["hg"]
+            lst.append({"gf": gf, "ga": ga,
+                        "result": "G" if gf > ga else ("B" if gf == ga else "M"),
+                        "xgf": m["hxg"] if home else m["axg"],
+                        "xga": m["axg"] if home else m["hxg"],
+                        "shots": None, "corners": None, "cards": None})
+        return list_summary(lst)
+    return {"vs_top": summary(top),
+            "vs_bottom": summary(set(table_order[10:]))}
+
+
 # ------------------------------------------------------------------- backtest
 def backtest(matches, team_ids, weeks=6, **kw):
     """Hafta bazlı ileri test: her hafta, önceki maçlarla eğitip tahmin eder."""
