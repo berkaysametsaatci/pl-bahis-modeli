@@ -143,7 +143,7 @@ CSS = """
   tr.rec td:first-child { border-left:3px solid var(--gold); }
   .group-title { font-family:Georgia,serif; font-size:16px; margin:16px 0 6px; color:var(--green); }
   .mini { display:flex; gap:8px; flex-wrap:wrap; margin-top:9px; }
-  .mini span { background:#f4f2ea; border:1px solid var(--line); border-radius:8px;
+  .mini > span { background:#f4f2ea; border:1px solid var(--line); border-radius:8px;
                padding:4px 9px; font-size:12px; font-variant-numeric:tabular-nums; }
   .mini b { color:var(--green); }
   footer { max-width:980px; margin:0 auto; padding:0 14px 32px; font-size:12px; color:var(--mut); }
@@ -319,12 +319,12 @@ def enrich_recs(recs):
 
 def market_groups(mk):
     m = mk["markets"]
-    rec_names = {r["market"]: r for r in mk["recommendations"]}
+    rec_by_key = {r.get("key", r["market"]): r for r in mk["recommendations"]}
 
     def row(name, key=None):
         key = key or name
         p = m[key]
-        rec = rec_names.get(name)
+        rec = rec_by_key.get(key)
         return {"name": name, "p": p, "fair": M.fair_odds(p),
                 "rec": bool(rec),
                 "confidence": rec["confidence"] if rec else "",

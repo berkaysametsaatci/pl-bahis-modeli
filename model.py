@@ -551,15 +551,15 @@ def markets(pred, home, away):
 
     # --- öneri seçimi ---
     candidates = []
-    def add(name, prob, min_p):
+    def add(name, prob, min_p, key=None):
         if prob >= min_p:
-            candidates.append({"market": name, "p": prob,
+            candidates.append({"market": name, "key": key or name, "p": prob,
                                "fair_odds": fair_odds(prob),
                                "confidence": confidence(prob)})
     best_1x2 = max((m["1"], "1"), (m["X"], "X"), (m["2"], "2"))
-    add(f"MS {best_1x2[1]}", best_1x2[0], 0.55)
+    add(f"MS {best_1x2[1]}", best_1x2[0], 0.55, key=best_1x2[1])
     best_dc = max((m["1X"], "1X"), (m["X2"], "X2"), (m["12"], "12"))
-    add(f"Çifte Şans {best_dc[1]}", best_dc[0], 0.72)
+    add(f"Çifte Şans {best_dc[1]}", best_dc[0], 0.72, key=best_dc[1])
     add("Üst 2.5" if m["Üst 2.5"] >= m["Alt 2.5"] else "Alt 2.5",
         max(m["Üst 2.5"], m["Alt 2.5"]), 0.58)
     add("Alt 3.5", m["Alt 3.5"], 0.66)
