@@ -490,6 +490,8 @@ FS_ALIASES = {"manchestercity": "Man City", "manchesterunited": "Man Utd",
               "wolverhamptonwanderers": "Wolves", "brightonhovealbion": "Brighton",
               "westhamunited": "West Ham", "newcastleunited": "Newcastle",
               "leedsunited": "Leeds", "igdirfk": "Iğdır", "vansporfk": "Vanspor",
+              "manisafk": "Manisa", "bodrumfk": "Bodrum",
+              "mardin1969spor": "Mardin 1969", "keciorengucu": "Ankara Keçiörengücü",
               "karagumruk": "Fatih Karagümrük", "amedspor": "Amed",
               "istanbulbasaksehir": "Buyuksehyr", "atleticomadrid": "Ath Madrid",
               "athleticbilbao": "Ath Bilbao", "realsociedad": "Sociedad",
@@ -730,21 +732,29 @@ def fs_league_data(code, name_to_id, stats_budget=80):
 
 
 def sofa_matches(code, name_to_id):
-    """Sofascore köprüsünden gelen maç istatistikleri (varsa)."""
-    path = os.path.join(DATA_DIR, f"sofa_{code}.json")
-    if not os.path.exists(path):
-        return []
-    try:
-        with open(path, encoding="utf-8") as fh:
-            store = json.load(fh)
-    except Exception:
+    """Sofascore köprüsünden gelen maç istatistikleri (varsa).
+
+    Repo içindeki tohum dosyası (data/sofa_<code>.json) taban alınır;
+    DATA_DIR'deki çalışma kopyası (ingest ile gelenler) üzerine yazılır.
+    Böylece Render yeniden başlasa bile backfill kaybolmaz."""
+    store = {}
+    seed = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                        "data", f"sofa_{code}.json")
+    for path in (seed, os.path.join(DATA_DIR, f"sofa_{code}.json")):
+        if os.path.exists(path):
+            try:
+                with open(path, encoding="utf-8") as fh:
+                    store.update(json.load(fh))
+            except Exception:
+                pass
+    if not store:
         return []
     norm = _fs_name_map(name_to_id)
     out = []
     for ev in store.values():
         h = norm.get(_norm_name(ev.get("home") or ""))
         a = norm.get(_norm_name(ev.get("away") or ""))
-        if not h or not a or ev.get("hg") is None:
+        if h is None or a is None or ev.get("hg") is None:
             continue
         try:
             dt = datetime.fromisoformat(ev["date"].replace("Z", "+00:00"))
