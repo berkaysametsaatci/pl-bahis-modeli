@@ -35,7 +35,7 @@ import os
 import sys
 import time
 import unicodedata
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import numpy as np
 import requests
@@ -323,6 +323,22 @@ def tsdb_events(league_id, season, refresh=False):
                 cached = data
         except Exception:
             cached, done_rounds = [], set()
+    def _ev_key(e):
+        return e.get("idEvent") or (e.get("dateEvent"), e.get("strHomeTeam"),
+                                     e.get("strAwayTeam"))
+    # Eski liste-formatı önbellek tur bilgisi taşımaz; turları olaylardan
+    # çıkar ve yinelenen olayları ayıkla (aksi halde tüm sezon iki kez
+    # eklenip eğitim verisi ikiye katlanır).
+    seen_ids, deduped = set(), []
+    for e in cached:
+        k = _ev_key(e)
+        if k not in seen_ids:
+            seen_ids.add(k)
+            deduped.append(e)
+    cached = deduped
+    if not done_rounds:
+        done_rounds = {int(e["intRound"]) for e in cached
+                       if str(e.get("intRound") or "").isdigit()}
     if cached and not refresh and len(done_rounds) >= 10:
         return cached
     events = list(cached)
@@ -347,7 +363,11 @@ def tsdb_events(league_id, season, refresh=False):
                 break
             continue
         empty_streak = 0
-        events.extend(evs)
+        for e in evs:
+            k = _ev_key(e)
+            if k not in seen_ids:
+                seen_ids.add(k)
+                events.append(e)
         done_rounds.add(rnd)
         # ilerlemeyi kaydet: yeniden başlatmada kaldığı yerden devam eder
         with open(path, "w", encoding="utf-8") as fh:
@@ -394,9 +414,21 @@ def _tsdb_match(e, name_to_id):
             "odds": {}, "date": dt}
 
 
-def _assign_rounds(fixtures):
+def _played_rounds(matches, by_id):
+    """Oynanmış tur sayısını takım başına maç sayısının medyanıyla tahmin eder.
+    Erken oynanan ileri tur maçları (örn. İspanya'da öne çekilen 23. hafta)
+    ve ertelenen maçlar medyanı bozmaz; max kullanmak bir sonraki turu atlatır."""
+    counts = sorted(sum(1 for m in matches if t in (m["home"], m["away"]))
+                    for t in by_id)
+    if not counts:
+        return 0
+    return counts[len(counts) // 2]
+
+
+def _assign_rounds(fixtures, base=0):
     """Fikstüre hafta numarası atar: ilk maçtan itibaren 7 günlük bloklar;
-    ilk blok 8 maçtan azsa pencere genişletilir."""
+    ilk blok 8 maçtan azsa pencere genişletilir. base, oynanmış tur sayısıdır;
+    yaklaşan ilk blok base+1 olarak numaralanır (örn. 14 tur oynanmışsa 15)."""
     fixtures = sorted(fixtures, key=lambda f: f["kickoff"])
     if not fixtures:
         return fixtures
@@ -410,7 +442,7 @@ def _assign_rounds(fixtures):
         window += 3
     for f in fixtures:
         dt = datetime.fromisoformat(f["kickoff"].replace("Z", "+00:00"))
-        f["gw"] = 1 + int((dt - t0).days // window)
+        f["gw"] = base + 1 + int((dt - t0).days // window)
     return fixtures
 
 
@@ -445,6 +477,322 @@ def _tsdb_name_map(name_to_id):
     return norm
 
 
+# ------------------------------------------------------------- Flashscore katmanı
+# Flashscore veri akışları (x-fsign başlığıyla): gün akışı f_1 + maç
+# istatistiği df_st (xG, şut, korner, kart). Sofascore API'si veri merkezi
+# IP'lerine 403 verdiği için backend'de Flashscore kullanılır.
+FS_TOURNAMENTS = {"E0": "dYlOSQOD", "T1": "Opdcd08Q", "T2": "Spw6Az1D",
+                  "SP1": "QVmLl54o", "D1": "W6BOzpK2", "I1": "COuk57Ci",
+                  "F1": "KIShoMk3"}
+FS_HEADERS = {**HEADERS, "x-fsign": "SW9D1eZo"}
+FS_ALIASES = {"manchestercity": "Man City", "manchesterunited": "Man Utd",
+              "tottenhamhotspur": "Spurs", "nottinghamforest": "Nott'm Forest",
+              "wolverhamptonwanderers": "Wolves", "brightonhovealbion": "Brighton",
+              "westhamunited": "West Ham", "newcastleunited": "Newcastle",
+              "leedsunited": "Leeds", "igdirfk": "Iğdır", "vansporfk": "Vanspor",
+              "karagumruk": "Fatih Karagümrük", "amedspor": "Amed",
+              "istanbulbasaksehir": "Buyuksehyr", "atleticomadrid": "Ath Madrid",
+              "athleticbilbao": "Ath Bilbao", "realsociedad": "Sociedad",
+              "realbetis": "Betis", "celtavigo": "Celta", "rayovallecano": "Vallecano",
+              "racingdesantander": "Santander", "deportivoalaves": "Alaves",
+              "deportivodeacoruna": "La Coruna", "bayerleverkusen": "Leverkusen",
+              "borussiadortmund": "Dortmund", "borussiamonchengladbach": "M'gladbach",
+              "eintrachtfrankfurt": "Ein Frankfurt", "1fckoln": "FC Koln",
+              "acmilan": "Milan", "intermilan": "Inter", "internazionale": "Inter",
+              "parissaintgermain": "Paris SG", "olympiquemarseille": "Marseille",
+              "olympiquelyonnais": "Lyon", "asmonaco": "Monaco",
+              "staderennais": "Rennes", "rcstrasbourg": "Strasbourg"}
+
+
+def _fs_name_map(name_to_id):
+    norm = {_norm_name(n): i for n, i in name_to_id.items()}
+    for alias, target in FS_ALIASES.items():
+        if target in name_to_id:
+            norm[alias] = name_to_id[target]
+    return norm
+
+
+def _fs_parse_fields(block, first_key):
+    fields = {}
+    for part in (first_key + block).split("¬"):
+        if "÷" in part:
+            k, v = part.split("÷", 1)
+            fields[k.strip()] = v
+    return fields
+
+
+def fs_fetch_day(offset):
+    """Flashscore gün akışı (geçmiş günler önbellekten)."""
+    day = (datetime.now(timezone.utc).date() +
+           timedelta(days=offset))
+    path = os.path.join(DATA_DIR, f"fs_day_{day.isoformat()}.txt")
+    if offset < 0 and os.path.exists(path):
+        with open(path, encoding="utf-8") as fh:
+            return fh.read()
+    try:
+        r = requests.get(f"https://www.flashscore.com/x/feed/f_1_{offset}_3_en_1",
+                         headers=FS_HEADERS, timeout=25)
+        r.raise_for_status()
+        text = r.text
+        time.sleep(0.25)
+    except Exception:
+        return ""
+    if offset < 0 and text:
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(text)
+    return text
+
+
+def fs_parse_day(text):
+    """Gün akışını {turnuva_id: [maç,...]} olarak ayrıştırır."""
+    out = {}
+    for block in text.split("~ZA")[1:]:
+        head = _fs_parse_fields(block.split("~AA")[0], "ZA")
+        tid = head.get("ZEE")
+        if not tid:
+            continue
+        matches = []
+        for mb in block.split("~AA")[1:]:
+            mf = _fs_parse_fields(mb, "AA")
+            if not mf.get("AA") or not mf.get("AE"):
+                continue
+            matches.append(mf)
+        out[tid] = matches
+    return out
+
+
+FS_PATHS = {"E0": "/football/england/premier-league/",
+            "T1": "/football/turkey/super-lig/",
+            "T2": "/football/turkey/1-lig/",
+            "SP1": "/football/spain/laliga/",
+            "D1": "/football/germany/bundesliga/",
+            "I1": "/football/italy/serie-a/",
+            "F1": "/football/france/ligue-1/"}
+
+
+def fs_tournament_page(code, kind):
+    """Turnuva sayfasına gömülü sonuç/fikstür akışını çeker (günlük önbellek)."""
+    today = datetime.now(timezone.utc).date().isoformat()
+    path = os.path.join(DATA_DIR, f"fs_page_{code}_{kind}_{today}.txt")
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as fh:
+            return fh.read()
+    try:
+        r = requests.get(f"https://www.flashscore.com{FS_PATHS[code]}{kind}/",
+                         headers=HEADERS, timeout=25)
+        html = r.text
+    except Exception:
+        return ""
+    import re as _re
+    m = _re.search(r"initialFeeds\['" + kind + r"'\]\s*=\s*\{\s*data:\s*`([^`]*)`",
+                   html)
+    if not m:
+        m = _re.search(r'initialFeeds\["summary-' + kind +
+                       r'"\]\s*=\s*\{\s*data:\s*`([^`]*)`', html)
+    data = m.group(1) if m else ""
+    if data:
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(data)
+    return data
+
+
+def fs_collect(code, days_back=10, days_fwd=14):
+    """Ligin maçlarını Flashscore'dan toplar (gün akışları + turnuva sayfası)."""
+    tid = FS_TOURNAMENTS[code]
+    by_mid = {}
+    for offset in range(-days_back, days_fwd + 1):
+        text = fs_fetch_day(offset)
+        if not text:
+            continue
+        for mf in fs_parse_day(text).get(tid, []):
+            by_mid[mf["AA"]] = mf
+    for kind in ("results", "fixtures"):
+        data = fs_tournament_page(code, kind)
+        if data:
+            for mf in fs_parse_day(data).get(tid, []):
+                by_mid[mf["AA"]] = mf
+    return list(by_mid.values())
+
+
+def _fs_stats_cache():
+    path = os.path.join(DATA_DIR, "fs_stats.json")
+    if os.path.exists(path):
+        try:
+            with open(path, encoding="utf-8") as fh:
+                return json.load(fh)
+        except Exception:
+            return {}
+    return {}
+
+
+def fs_match_stats(mid, cache):
+    """Maç istatistiği (xG/şut/korner/kart); önbellekli."""
+    if mid in cache:
+        return cache[mid]
+    stats = None
+    try:
+        r = requests.get(f"https://www.flashscore.com/x/feed/df_st_1_{mid}",
+                         headers=FS_HEADERS, timeout=20)
+        text = r.text if r.status_code == 200 else ""
+    except Exception:
+        text = ""
+    if text and len(text) > 10:
+        want = {"Expected goals (xG)": ("hxg", "axg"),
+                "Total shots": ("hs", "as"),
+                "Shots on target": ("hst", "ast"),
+                "Corner kicks": ("hc", "ac"),
+                "Yellow cards": ("hy", "ay"),
+                "Red cards": ("hr", "ar")}
+        stats = {}
+        for seg in text.split("~SD")[1:]:
+            f = _fs_parse_fields(seg, "SD")
+            name = f.get("SG")
+            if name in want and want[name][0] not in stats:
+                try:
+                    stats[want[name][0]] = float(f["SH"])
+                    stats[want[name][1]] = float(f["SI"])
+                except Exception:
+                    pass
+        if stats:
+            for k in ("hs", "as", "hst", "ast", "hc", "ac", "hy", "ay", "hr", "ar"):
+                if k in stats:
+                    stats[k] = int(stats[k])
+            if "hy" in stats:
+                stats["hcards"] = stats.get("hy", 0) + stats.get("hr", 0)
+                stats["acards"] = stats.get("ay", 0) + stats.get("ar", 0)
+        else:
+            stats = None
+    cache[mid] = stats
+    return stats
+
+
+def _fs_to_match(mf, norm, stats):
+    """Flashscore kaydını model maç sözlüğüne çevirir (bitmiş maç)."""
+    h = norm.get(_norm_name(mf.get("AE") or ""))
+    a = norm.get(_norm_name(mf.get("AF") or ""))
+    if not h or not a or mf.get("AB") != "3":
+        return None
+    try:
+        hg, ag = int(mf["AG"]), int(mf["AH"])
+        dt = datetime.fromtimestamp(int(mf["AD"]), tz=timezone.utc)
+    except Exception:
+        return None
+    # BC/BD ikinci yarı golleri; ilk yarı = toplam - ikinci yarı
+    try:
+        hthg = hg - int(mf.get("BC") or 0)
+        htag = ag - int(mf.get("BD") or 0)
+        if hthg < 0 or htag < 0:
+            hthg = htag = None
+    except Exception:
+        hthg = htag = None
+    m = {"home": h, "away": a, "hg": hg, "ag": ag, "hthg": hthg, "htag": htag,
+         "hxg": None, "axg": None, "hs": None, "as": None, "hst": None,
+         "ast": None, "hc": None, "ac": None, "hy": None, "ay": None,
+         "hr": None, "ar": None, "hcards": None, "acards": None,
+         "referee": None, "odds": {}, "date": dt, "fs_id": mf["AA"]}
+    if stats:
+        m.update(stats)
+    return m
+
+
+def fs_league_data(code, name_to_id, stats_budget=80):
+    """Lig için Flashscore maçları + fikstürü; istatistik çekimi bütçeli."""
+    norm = _fs_name_map(name_to_id)
+    raw = fs_collect(code)
+    cache = _fs_stats_cache()
+    matches, fixtures, missing_stats = [], [], 0
+    for mf in raw:
+        if mf.get("AB") == "3":
+            stats = cache.get(mf["AA"], "unset")
+            if stats == "unset":
+                if missing_stats < stats_budget:
+                    stats = fs_match_stats(mf["AA"], cache)
+                    missing_stats += 1
+                    time.sleep(0.35)
+                else:
+                    stats = None
+            m = _fs_to_match(mf, norm, stats if isinstance(stats, dict) else None)
+            if m:
+                matches.append(m)
+        elif mf.get("AB") == "1":
+            h = norm.get(_norm_name(mf.get("AE") or ""))
+            a = norm.get(_norm_name(mf.get("AF") or ""))
+            if h and a:
+                dt = datetime.fromtimestamp(int(mf["AD"]), tz=timezone.utc)
+                fixtures.append({"home": h, "away": a, "kickoff": dt.isoformat()})
+    path = os.path.join(DATA_DIR, "fs_stats.json")
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(cache, fh)
+    matches.sort(key=lambda m: m["date"])
+    with_stats = sum(1 for m in matches if m["hxg"] is not None)
+    coverage = with_stats / len(matches) if matches else 0.0
+    return matches, fixtures, coverage
+
+
+def sofa_matches(code, name_to_id):
+    """Sofascore köprüsünden gelen maç istatistikleri (varsa)."""
+    path = os.path.join(DATA_DIR, f"sofa_{code}.json")
+    if not os.path.exists(path):
+        return []
+    try:
+        with open(path, encoding="utf-8") as fh:
+            store = json.load(fh)
+    except Exception:
+        return []
+    norm = _fs_name_map(name_to_id)
+    out = []
+    for ev in store.values():
+        h = norm.get(_norm_name(ev.get("home") or ""))
+        a = norm.get(_norm_name(ev.get("away") or ""))
+        if not h or not a or ev.get("hg") is None:
+            continue
+        try:
+            dt = datetime.fromisoformat(ev["date"].replace("Z", "+00:00"))
+        except Exception:
+            continue
+        m = {"home": h, "away": a, "hg": ev["hg"], "ag": ev["ag"],
+             "hthg": ev.get("hthg"), "htag": ev.get("htag"),
+             "hxg": ev.get("hxg"), "axg": ev.get("axg"),
+             "hs": ev.get("hs"), "as": ev.get("as"),
+             "hst": ev.get("hst"), "ast": ev.get("ast"),
+             "hc": ev.get("hc"), "ac": ev.get("ac"),
+             "hy": ev.get("hy"), "ay": ev.get("ay"),
+             "hr": ev.get("hr"), "ar": ev.get("ar"),
+             "hcards": None, "acards": None,
+             "referee": None, "odds": {}, "date": dt}
+        if m["hy"] is not None:
+            m["hcards"] = (m["hy"] or 0) + (m["hr"] or 0)
+            m["acards"] = (m["ay"] or 0) + (m["ar"] or 0)
+        out.append(m)
+    return out
+
+
+def _merge_fs(matches, fs_matches):
+    """Ek kaynak maçlarını ana listeye ekler; eksik istatistikleri doldurur.
+
+    Eşleştirme (ev, deplasman) + ±2 gün toleransıyla yapılır (kaynakların
+    tarih/saat dilimi farkları yinelenen maç yaratmasın diye).
+    """
+    by_pair = {}
+    for m in matches:
+        by_pair.setdefault((m["home"], m["away"]), []).append(m)
+    for fm in fs_matches:
+        base = None
+        for cand in by_pair.get((fm["home"], fm["away"]), []):
+            if abs((cand["date"] - fm["date"]).days) <= 2:
+                base = cand
+                break
+        if base is not None:
+            for k in ("hxg", "axg", "hs", "as", "hst", "ast", "hc", "ac",
+                      "hy", "ay", "hr", "ar", "hcards", "acards", "hthg", "htag"):
+                if base.get(k) is None and fm.get(k) is not None:
+                    base[k] = fm[k]
+        else:
+            matches.append(fm)
+            by_pair.setdefault((fm["home"], fm["away"]), []).append(fm)
+    return sorted(matches, key=lambda m: m["date"])
+
+
 def build_league(code, refresh=False):
     """Ligi eğitir ve web katmanının beklediği durum sözlüğünü döndürür."""
     meta = LEAGUES[code]
@@ -452,6 +800,12 @@ def build_league(code, refresh=False):
         fpl, rows, odds_rows, prev_rows = load_data(refresh=refresh)
         by_id, by_name, name_to_id = team_maps(fpl)
         matches = supplement_with_fpl(parse_matches(rows, name_to_id), fpl, by_id)
+        try:
+            fs_matches, _fs_fix, coverage = fs_league_data(code, name_to_id)
+            matches = _merge_fs(matches, fs_matches)
+            matches = _merge_fs(matches, sofa_matches(code, name_to_id))
+        except Exception:
+            coverage = 1.0
         pred = Predictor(by_id.keys(), use_xg=True).fit(matches)
         injuries = injury_report(fpl.get("players", []), by_id.keys())
         pred.set_injuries(injuries)
@@ -460,7 +814,8 @@ def build_league(code, refresh=False):
                 "fixtures": upcoming_fixtures(fpl),
                 "odds": parse_odds(odds_rows, name_to_id, div="E0"),
                 "h2h": parse_h2h(prev_rows, matches, name_to_id),
-                "injuries": injuries, "use_xg": True, "has_odds": True}
+                "injuries": injuries, "use_xg": True, "has_odds": True,
+                "stats_coverage": coverage}
 
     cur_path = _league_file(code, "cur") if meta["fd"] else None
     if refresh or (cur_path and not os.path.exists(cur_path)) or \
@@ -477,6 +832,15 @@ def build_league(code, refresh=False):
         by_id = {i: n for n, i in name_to_id.items()}
         matches = parse_matches(rows, name_to_id)
         use_xg = any(m["hxg"] is not None for m in matches)
+        # Flashscore: tazelik + eksik istatistik tamamlama
+        fs_fixtures, coverage = [], 1.0
+        try:
+            fs_matches, fs_fixtures, coverage = fs_league_data(code, name_to_id)
+            matches = _merge_fs(matches, fs_matches)
+            matches = _merge_fs(matches, sofa_matches(code, name_to_id))
+            use_xg = any(m["hxg"] is not None for m in matches)
+        except Exception:
+            pass
         # fikstür: fixtures.csv'de varsa oradan, yoksa TSDB'den
         fixtures = []
         for r in odds_rows:
@@ -497,13 +861,17 @@ def build_league(code, refresh=False):
                                                     microsecond=0)
         fixtures = [f for f in fixtures
                     if datetime.fromisoformat(f["kickoff"].replace("Z", "+00:00")) >= _today]
-        if len(fixtures) < 4 and meta["tsdb"]:
-            # fixtures.csv gecikmişse TSDB'nin yaklaşan turlarıyla tamamla
+        # Fikstürü her zaman Flashscore + TSDB yaklaşan turlarıyla tamamla:
+        # fixtures.csv bir sonraki tura erken yuvarlanırsa bu hafta sonunun
+        # turu sayfadan kaybolmasın (SP1'de 16. hafta böyle kayboldu).
+        seen = {(f["home"], f["away"]) for f in fixtures}
+        for f in fs_fixtures:
+            if (f["home"], f["away"]) not in seen:
+                fixtures.append(f)
+                seen.add((f["home"], f["away"]))
+        if meta["tsdb"]:
             norm = _tsdb_name_map(name_to_id)
-            seen = {(f["home"], f["away"]) for f in fixtures}
-            played_rounds = max(
-                (sum(1 for m in matches if t in (m["home"], m["away"]))
-                 for t in by_id), default=0)
+            played_rounds = _played_rounds(matches, by_id)
             for e in tsdb_next_fixtures(meta["tsdb"], played_rounds + 1, rounds=3):
                 h = norm.get(_norm_name(e.get("strHomeTeam") or ""))
                 a = norm.get(_norm_name(e.get("strAwayTeam") or ""))
@@ -512,6 +880,8 @@ def build_league(code, refresh=False):
                                      "kickoff": f"{e['dateEvent']}T{e.get('strTime') or '15:00:00'}+00:00"})
         h2h = parse_h2h(prev_rows, matches, name_to_id)
     else:
+        # TFF 1. Lig: sonuçlar TheSportsDB + Flashscore (istatistikler
+        # Flashscore'dan; id'ler biriktikçe kapsama büyür)
         events = tsdb_events(meta["tsdb"], TSDB_SEASON, refresh=refresh)
         prev_events = tsdb_events(meta["tsdb"], TSDB_PREV_SEASON, refresh=refresh)
         names = sorted({e["strHomeTeam"] for e in events} |
@@ -520,12 +890,24 @@ def build_league(code, refresh=False):
         by_id = {i: n for n, i in name_to_id.items()}
         matches = sorted((m for m in (_tsdb_match(e, name_to_id) for e in events)
                           if m), key=lambda m: m["date"])
-        use_xg = False
         fixtures = [{"home": name_to_id[e["strHomeTeam"]],
                      "away": name_to_id[e["strAwayTeam"]],
                      "kickoff": f"{e['dateEvent']}T{e.get('strTime') or '15:00:00'}+00:00"}
                     for e in events if e.get("intHomeScore") is None
                     and e.get("strHomeTeam") in name_to_id]
+        coverage = 0.0
+        try:
+            fs_matches, fs_fixtures, coverage = fs_league_data(
+                code, name_to_id, stats_budget=150)
+            matches = _merge_fs(matches, fs_matches)
+            matches = _merge_fs(matches, sofa_matches(code, name_to_id))
+            if fs_fixtures:
+                seen = {(f["home"], f["away"]) for f in fixtures}
+                fixtures += [f for f in fs_fixtures
+                             if (f["home"], f["away"]) not in seen]
+        except Exception:
+            pass
+        use_xg = any(m["hxg"] is not None for m in matches)
         odds = {}
         h2h = {}
         for e in prev_events:
@@ -547,10 +929,13 @@ def build_league(code, refresh=False):
                 if datetime.fromisoformat(f["kickoff"].replace("Z", "+00:00"))
                 >= now.replace(hour=0, minute=0, second=0, microsecond=0)]
     pred = Predictor(by_id.keys(), use_xg=use_xg).fit(matches)
+    played_rounds = _played_rounds(matches, by_id)
     return {"code": code, "meta": meta, "pred": pred, "by_id": by_id,
             "by_name": by_name, "matches": matches,
-            "fixtures": _assign_rounds(fixtures), "odds": odds, "h2h": h2h,
-            "injuries": {}, "use_xg": use_xg, "has_odds": bool(odds)}
+            "fixtures": _assign_rounds(fixtures, base=played_rounds),
+            "odds": odds, "h2h": h2h,
+            "injuries": {}, "use_xg": use_xg, "has_odds": bool(odds),
+            "stats_coverage": coverage}
 
 
 # ------------------------------------------------------------------- Elo

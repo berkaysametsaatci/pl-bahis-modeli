@@ -1,4 +1,22 @@
-# Bahis Modeli v6 (Çok Ligli)
+# Bahis Modeli v7.1 (Çok Ligli + Flashscore/Sofascore)
+
+## v7.1 değişiklikleri
+
+- **Hafta etiketi düzeltmesi:** PL dışındaki liglerde fikstür başlığı
+  artık gerçek hafta numarasını gösteriyor (önceden hep "1. Hafta").
+  Oynanmış tur sayısı, öne çekilen ileri tur maçlarının bozmayacağı
+  şekilde takım başına maç sayısının medyanıyla hesaplanır.
+- **Fikstür tamamlama:** fixtures.csv bir sonraki tura erken
+  yuvarlanırsa bu hafta sonunun turu kaybolmuyor; fikstür her zaman
+  Flashscore ve TheSportsDB yaklaşan turlarıyla birleştirilir
+  (La Liga 16. hafta bu yüzden canlıda görünmüyordu).
+- **v7:** Flashscore backend'den maç istatistikleri (xG, şut, korner,
+  kart) çekilir; TFF 1. Lig'de son haftaların maçları xG'li oldu ve
+  korner/İY/kart marketleri açıldı. Sofascore sunucudan engelli
+  olduğundan, Berkay'ın Chrome'undan toplanan istatistikler
+  `POST /api/ingest/sofa/<code>` köprüsüyle (INGEST_TOKEN korumalı)
+  siteye gönderilir. Eksik eğitim artık tam durumu ezmez
+  (lig salınımı düzeltmesi).
 
 Premier Lig, Süper Lig, TFF 1. Lig, La Liga, Bundesliga, Serie A ve
 Ligue 1 verisiyle çalışan, profesyonel bahisçiler için tasarlanmış
@@ -11,13 +29,14 @@ Canlı adres: https://pl-bahis-modeli.onrender.com
 |---|---|---|---|
 | Premier Lig | football-data.co.uk (xG dahil) + FPL API | FPL | fixtures.csv |
 | Süper Lig | football-data.co.uk (xG dahil) | fixtures.csv / TheSportsDB | fixtures.csv |
-| TFF 1. Lig | TheSportsDB (gol tabanlı model) | TheSportsDB | — |
+| TFF 1. Lig | TheSportsDB + Flashscore istatistikleri + Sofascore köprüsü (xG) | TheSportsDB / Flashscore | — |
 | La Liga / Bundesliga / Serie A / Ligue 1 | football-data.co.uk (xG dahil) | fixtures.csv / TheSportsDB | fixtures.csv |
 
 Backend, tüm kaynakları 6 saatte bir otomatik çeker (veri toplayıcı);
 sakatlık düzeltmesi yalnızca Premier Lig'de (FPL oyuncu verisi) vardır.
-TFF 1. Lig'de xG/şut/korner verisi olmadığından model gol tabanlı
-çalışır ve korner/kart/şut/ilk-yarı marketleri gösterilmez.
+TFF 1. Lig'de xG/şut/korner verisi Flashscore ve Sofascore
+köprüsünden gelir; istatistiği olan maçlarda korner/kart/şut/İY
+marketleri açılır, olmayanlarda model gol tabanlı çalışır.
 
 ## Modelin katmanları
 

@@ -18,6 +18,7 @@ Sayfalar:
 Her lig açılışta arka planda eğitilir; veri 6 saatten eskiyse yenilenir.
 """
 
+import json
 import os
 import threading
 from datetime import datetime, timezone
@@ -46,8 +47,9 @@ def _backtest_worker(code):
 
 
 def _incomplete(state):
-    """Verisi eksik lig: fikstür yok ya da eğitim maçı çok az."""
-    return not state["fixtures"] or len(state["matches"]) < 80
+    """Verisi eksik lig: fikstür yok, eğitim maçı az ya da istatistik eksik."""
+    return (not state["fixtures"] or len(state["matches"]) < 80
+            or state.get("stats_coverage", 1.0) < 0.8)
 
 
 def _retry_worker(code):
@@ -70,7 +72,12 @@ def train_league(code, refresh=False):
                  backtest=None, value_bt=None,
                  trained_at=datetime.now(timezone.utc))
     with _lock:
-        _leagues[code] = state
+        old = _leagues.get(code)
+        # eksik eğitim, tam durumu ezmesin (hız sınırı salınımı)
+        if old is not None and _incomplete(state) and not _incomplete(old):
+            state = old
+        else:
+            _leagues[code] = state
     threading.Thread(target=_backtest_worker, args=(code,), daemon=True).start()
     if _incomplete(state):
         threading.Thread(target=_retry_worker, args=(code,), daemon=True).start()
@@ -884,6 +891,34 @@ def api_elo():
     return jsonify([{"team": s["by_id"][t], "elo": round(s["pred"].elo.ratings[t], 1),
                      "trend5": round(elo_trend(s["pred"], t), 1)}
                     for t in sorted(s["by_id"], key=lambda t: -s["pred"].elo.ratings[t])])
+
+
+@app.route("/api/ingest/sofa/<code>", methods=["POST"])
+def api_ingest_sofa(code):
+    """Sofascore köprüsü: tarayıcıdan toplanan maç istatistiklerini alır."""
+    import os as _os
+    token = _os.environ.get("INGEST_TOKEN", "")
+    if not token or request.args.get("token") != token:
+        return jsonify({"error": "unauthorized"}), 403
+    if code not in M.LEAGUES:
+        return jsonify({"error": "unknown league"}), 404
+    payload = request.get_json(silent=True) or {}
+    events = payload.get("events") or []
+    path = _os.path.join(M.DATA_DIR, f"sofa_{code}.json")
+    store = {}
+    if _os.path.exists(path):
+        try:
+            with open(path, encoding="utf-8") as fh:
+                store = json.load(fh)
+        except Exception:
+            store = {}
+    for ev in events:
+        if ev.get("id") is not None:
+            store[str(ev["id"])] = ev
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(store, fh)
+    threading.Thread(target=lambda: train_league(code), daemon=True).start()
+    return jsonify({"stored": len(store)})
 
 
 @app.route("/api/predict")
