@@ -1,16 +1,21 @@
 #!/usr/bin/env python3
 """
-Premier Lig Bahis Modeli v4 — profesyonel web arayüzü.
+Bahis Modeli v6 — çok ligli profesyonel web arayüzü.
+
+Ligler: Premier Lig, Süper Lig, TFF 1. Lig, La Liga, Bundesliga,
+Serie A, Ligue 1.
 
 Sayfalar:
-  /                          -> value fırsatları, öneriler, fikstür,
-                                puan durumu, Elo tablosu, strateji testi
-  /mac/<ev_id>/<dep_id>      -> maç detayı: market tahtası, oran/value,
-                                sakatlıklar, H2H, hava, kupon + Kelly
-  /api/elo, /api/predict     -> JSON
-  /refresh                   -> veriyi yeniler
+  /                          -> Premier Lig ana sayfası
+  /lig/<kod>                 -> lig ana sayfası (value, öneriler, fikstür,
+                                puan durumu, Elo tablosu, strateji testi)
+  /lig/<kod>/mac/<ev>/<dep>  -> maç detayı: market tahtası, oran/value,
+                                analiz motoru, H2H, kupon + Kelly
+  /mac/<ev>/<dep>            -> Premier Lig maç detayı (eski bağlantılar)
+  /api/elo, /api/predict     -> JSON (?league=T1 parametresiyle)
+  /refresh/<kod>             -> lig verisini yeniler
 
-Model açılışta eğitilir; veri 6 saatten eskiyse otomatik yenilenir.
+Her lig açılışta arka planda eğitilir; veri 6 saatten eskiyse yenilenir.
 """
 
 import os
@@ -23,10 +28,54 @@ import model as M
 
 app = Flask(__name__)
 
-_state = {"pred": None, "by_id": None, "by_name": None, "matches": [],
-          "fixtures": [], "odds": {}, "h2h": {}, "injuries": {},
-          "table": [], "backtest": None, "value_bt": None, "trained_at": None}
+_leagues = {}
 _lock = threading.Lock()
+
+
+def _backtest_worker(code):
+    s = _leagues.get(code)
+    if not s:
+        return
+    bt = M.backtest(s["matches"], s["by_id"].keys(), use_xg=s["use_xg"])
+    vb = M.value_backtest(s["matches"], s["by_id"].keys(), use_xg=s["use_xg"]) \
+        if any((m.get("odds") or {}).get("avg_h") for m in s["matches"]) else None
+    with _lock:
+        if code in _leagues:
+            _leagues[code]["backtest"] = bt
+            _leagues[code]["value_bt"] = vb
+
+
+def train_league(code, refresh=False):
+    state = M.build_league(code, refresh=refresh)
+    table_rows, table_order = compute_table(state["matches"], state["by_id"])
+    state.update(table=table_rows, table_order=table_order,
+                 backtest=None, value_bt=None,
+                 trained_at=datetime.now(timezone.utc))
+    with _lock:
+        _leagues[code] = state
+    threading.Thread(target=_backtest_worker, args=(code,), daemon=True).start()
+    return state
+
+
+def ensure_fresh(code):
+    s = _leagues.get(code)
+    if s is None:
+        return train_league(code)
+    age = (datetime.now(timezone.utc) - s["trained_at"]).total_seconds()
+    if age > 6 * 3600:
+        return train_league(code, refresh=True)
+    return s
+
+
+def _warm_all():
+    for code in M.LEAGUES:
+        try:
+            train_league(code)
+        except Exception:
+            pass
+
+
+threading.Thread(target=_warm_all, daemon=True).start()
 
 
 def compute_table(matches, by_id):
@@ -50,34 +99,13 @@ def compute_table(matches, by_id):
               "av": table[t]["gf"] - table[t]["ga"]} for t in order], order)
 
 
-def train(refresh=False):
-    fpl, rows, odds_rows, prev_rows = M.load_data(refresh=refresh)
-    by_id, by_name, name_to_id = M.team_maps(fpl)
-    matches = M.supplement_with_fpl(M.parse_matches(rows, name_to_id), fpl, by_id)
-    pred = M.Predictor(by_id.keys()).fit(matches)
-    injuries = M.injury_report(fpl.get("players", []), by_id.keys())
-    pred.set_injuries(injuries)
-    table_rows, table_order = compute_table(matches, by_id)
-    with _lock:
-        _state.update(
-            pred=pred, by_id=by_id, by_name=by_name, matches=matches,
-            fixtures=M.upcoming_fixtures(fpl),
-            odds=M.parse_odds(odds_rows, name_to_id),
-            h2h=M.parse_h2h(prev_rows, matches, name_to_id),
-            injuries=injuries, table=table_rows, table_order=table_order,
-            backtest=M.backtest(matches, by_id.keys()),
-            value_bt=M.value_backtest(matches, by_id.keys()),
-            trained_at=datetime.now(timezone.utc))
-    return _state
-
-
-def ensure_fresh():
-    if _state["pred"] is None:
-        train()
-        return
-    age = (datetime.now(timezone.utc) - _state["trained_at"]).total_seconds()
-    if age > 6 * 3600:
-        train(refresh=True)
+def league_nav(active):
+    pills = []
+    for code, meta in M.LEAGUES.items():
+        cls = "lpill active" if code == active else "lpill"
+        href = "/" if code == "E0" else f"/lig/{code}"
+        pills.append(f'<a class="{cls}" href="{href}">{meta["country"]} · {meta["name"]}</a>')
+    return "".join(pills)
 
 
 def pct(p):
@@ -203,6 +231,11 @@ CSS = """
   .sumstrip span { background:#fbf6e7; border:1px solid #eadfbe; border-radius:8px;
                    padding:4px 9px; font-size:12px; font-variant-numeric:tabular-nums; }
   .sumstrip b { color:var(--green); }
+  .lnav { display:flex; gap:6px; flex-wrap:wrap; margin-top:14px; }
+  .lpill { color:#cfe0d4; border:1px solid rgba(243,234,211,.35); border-radius:16px;
+           padding:3px 11px; font-size:12px; text-decoration:none; }
+  .lpill.active { background:var(--gold); color:var(--green); border-color:var(--gold); font-weight:bold; }
+  .lpill:hover { color:#fff; }
   footer { max-width:980px; margin:0 auto; padding:0 14px 32px; font-size:12px; color:var(--mut); }
 """
 
@@ -210,15 +243,16 @@ HOME = """
 <!doctype html>
 <html lang="tr"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Premier Lig Bahis Modeli</title><style>""" + CSS + """</style></head><body>
+<title>{{ league.name }} Bahis Modeli</title><style>""" + CSS + """</style></head><body>
 <header>
-  <h1>Premier Lig <i>Bahis Modeli</i></h1>
-  <p>Elo gücü · son 10 maç formu · xG Poisson · canlı oran value analizi · sakatlık düzeltmesi</p>
+  <h1>{{ league.country }} <i>{{ league.name }}</i></h1>
+  <p>Elo gücü · son 10 maç formu · {% if use_xg %}xG Poisson{% else %}gol tabanlı Poisson{% endif %}{% if has_odds %} · canlı oran value analizi{% endif %}{% if league.fpl %} · sakatlık düzeltmesi{% endif %}</p>
+  <div class="lnav">{{ nav|safe }}</div>
   <div class="strip">
     <span>Eğitim: <b>{{ train_matches }} maç</b></span>
-    <span>Backtest isabeti: <b>%{{ "%.1f"|format(bt.accuracy) }}</b></span>
-    <span>Log-loss: <b>{{ "%.3f"|format(bt.logloss) }}</b></span>
-    <span>Value stratejisi ROI: <b>%{{ "%+.1f"|format(vb.roi) }}</b> ({{ vb.total_bets }} bahis)</span>
+    {% if bt %}<span>Backtest isabeti: <b>%{{ "%.1f"|format(bt.accuracy) }}</b></span>
+    <span>Log-loss: <b>{{ "%.3f"|format(bt.logloss) }}</b></span>{% endif %}
+    {% if vb %}<span>Value stratejisi ROI: <b>%{{ "%+.1f"|format(vb.roi) }}</b> ({{ vb.total_bets }} bahis)</span>{% endif %}
     <span>Son güncelleme: <b>{{ trained_at }}</b></span>
   </div>
 </header>
@@ -230,7 +264,7 @@ HOME = """
   <div class="picks">
     {% for pk in value_picks %}
     <div class="pick value">
-      <div class="match"><a href="/mac/{{ pk.home_id }}/{{ pk.away_id }}">{{ pk.home }} – {{ pk.away }}</a> · {{ pk.when }}</div>
+      <div class="match"><a href="{{ base }}/mac/{{ pk.home_id }}/{{ pk.away_id }}">{{ pk.home }} – {{ pk.away }}</a> · {{ pk.when }}</div>
       <div class="market">{{ pk.market }}</div>
       <div class="meta">Model <b>{{ pct(pk.p) }}</b> · adil <b>{{ pk.fair }}</b> · oran <b>{{ pk.price }}</b><br>
       EV <b>%{{ "%+.1f"|format(pk.ev * 100) }}</b> · Kelly %{{ "%.1f"|format(pk.quarter_kelly * 100) }}
@@ -239,8 +273,8 @@ HOME = """
     {% endfor %}
   </div>
   {% else %}
-  <div class="card">Bu haftanın oranları henüz yayınlanmadı ya da model hiçbir seçimde %5 üzeri değer görmüyor.
-  Oranlar güncellenince bu bölüm otomatik dolar.</div>
+  <div class="card">{% if has_odds %}Bu haftanın oranları henüz yayınlanmadı ya da model hiçbir seçimde %5 üzeri değer görmüyor.
+  Oranlar güncellenince bu bölüm otomatik dolar.{% else %}Bu lig için ücretsiz canlı oran kaynağı yok; value analizi yalnızca oran verisi olan liglerde çalışır. Adil oranlar maç sayfalarında gösterilir.{% endif %}</div>
   {% endif %}
 
   <h2>Haftanın Önerileri<span class="rule"></span></h2>
@@ -248,7 +282,7 @@ HOME = """
   <div class="picks">
     {% for pk in top_picks %}
     <div class="pick">
-      <div class="match"><a href="/mac/{{ pk.home_id }}/{{ pk.away_id }}">{{ pk.home }} – {{ pk.away }}</a> · {{ pk.when }}</div>
+      <div class="match"><a href="{{ base }}/mac/{{ pk.home_id }}/{{ pk.away_id }}">{{ pk.home }} – {{ pk.away }}</a> · {{ pk.when }}</div>
       <div class="market">{{ pk.market }}</div>
       <div class="meta"><b>{{ pct(pk.p) }}</b> · adil oran <b>{{ pk.fair_odds }}</b>
         <span class="badge {{ pk.badge_class }}">{{ pk.confidence }}</span></div>
@@ -260,12 +294,13 @@ HOME = """
   {% for m in matches %}
   <div class="card">
     <div class="when">{{ m.when }}</div>
-    <div class="teams"><a href="/mac/{{ m.home_id }}/{{ m.away_id }}">{{ m.home }} – {{ m.away }}</a>
+    <div class="teams"><a href="{{ base }}/mac/{{ m.home_id }}/{{ m.away_id }}">{{ m.home }} – {{ m.away }}</a>
       <span class="fav">Favori: {{ m.fav }}</span>
       {% if m.has_value %}<span class="badge b-value">VALUE VAR</span>{% endif %}</div>
     <div class="nums">Elo <b>{{ "%.0f"|format(m.elo_home) }}</b> – <b>{{ "%.0f"|format(m.elo_away) }}</b>
       · Beklenen gol <b>{{ "%.2f"|format(m.xg_home) }} – {{ "%.2f"|format(m.xg_away) }}</b>
-      · Korner <b>{{ "%.1f"|format(m.corners_total) }}</b> · Kart <b>{{ "%.1f"|format(m.cards_total) }}</b></div>
+      {% if m.corners_total is not none %}· Korner <b>{{ "%.1f"|format(m.corners_total) }}</b>{% endif %}
+      {% if m.cards_total is not none %}· Kart <b>{{ "%.1f"|format(m.cards_total) }}</b>{% endif %}</div>
     <div class="bar">
       <div class="h" style="width:{{ m.p_home * 100 }}%"></div>
       <div class="d" style="width:{{ m.p_draw * 100 }}%"></div>
@@ -309,12 +344,13 @@ HOME = """
           <td class="r elo">{{ "%.0f"|format(r.elo) }}</td>
           <td class="r {{ 'up' if r.trend >= 0 else 'down' }}">{{ "%+.0f"|format(r.trend) }}</td>
           <td>{{ r.chips|safe }}</td>
-          <td class="r">{{ "%+.2f"|format(r.xg_diff) }}</td>
+          <td class="r">{% if r.xg_diff is not none %}{{ "%+.2f"|format(r.xg_diff) }}{% else %}—{% endif %}</td>
           <td class="r">{{ "%.2f"|format(r.ppg) }}</td></tr>
       {% endfor %}
     </table>
   </div>
 
+  {% if vb %}
   <h2>Strateji Testi<span class="rule"></span></h2>
   <div class="card">
     <p style="margin:0">Son {{ vb.weeks }} haftada, kapanış oranlarına karşı modelin %5 üzeri değer gördüğü
@@ -323,8 +359,9 @@ HOME = """
     (MS: {{ vb.bets }} bahis, {{ "%+.2f"|format(vb.profit) }}; Alt/Üst: {{ vb.bets_ou }} bahis, {{ "%+.2f"|format(vb.profit_ou) }}).</p>
     <p class="scores">Not: {{ vb.total_bets }} bahis küçük bir örneklemdir; geçmiş ROI gelecek kazancı garanti etmez.</p>
   </div>
+  {% endif %}
 </main>
-<footer>Olasılıklar model tahminidir; hiçbir model kazancı garanti etmez. · <a href="/refresh">Veriyi yenile</a></footer>
+<footer>Olasılıklar model tahminidir; hiçbir model kazancı garanti etmez. · <a href="/refresh/{{ league_code }}">Veriyi yenile</a></footer>
 </body></html>
 """
 
@@ -332,16 +369,17 @@ DETAIL = """
 <!doctype html>
 <html lang="tr"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{{ home }} – {{ away }} | Premier Lig Bahis Modeli</title><style>""" + CSS + """</style></head><body>
+<title>{{ home }} – {{ away }} | {{ league.name }} Bahis Modeli</title><style>""" + CSS + """</style></head><body>
 <header>
   <h1>{{ home }} <i>–</i> {{ away }}</h1>
-  <p><a href="/">← Tüm tahminler</a> · {{ when }}</p>
+  <p><a href="{{ base or '/' }}">← {{ league.name }} tahminleri</a> · {{ when }}</p>
+  <div class="lnav">{{ nav|safe }}</div>
   <div class="strip">
     <span>Elo: <b>{{ "%.0f"|format(p.elo.home_rating) }} – {{ "%.0f"|format(p.elo.away_rating) }}</b></span>
     <span>Beklenen gol: <b>{{ "%.2f"|format(p.xg_home) }} – {{ "%.2f"|format(p.xg_away) }}</b></span>
-    <span>Korner: <b>{{ "%.1f"|format(corners.expected_home) }} – {{ "%.1f"|format(corners.expected_away) }}</b></span>
-    <span>Kart: <b>{{ "%.1f"|format(cards.expected_total) }}</b></span>
-    <span>Şut: <b>{{ "%.1f"|format(shots.expected_total) }}</b></span>
+    {% if corners %}<span>Korner: <b>{{ "%.1f"|format(corners.expected_home) }} – {{ "%.1f"|format(corners.expected_away) }}</b></span>{% endif %}
+    {% if cards %}<span>Kart: <b>{{ "%.1f"|format(cards.expected_total) }}</b></span>{% endif %}
+    {% if shots %}<span>Şut: <b>{{ "%.1f"|format(shots.expected_total) }}</b></span>{% endif %}
   </div>
 </header>
 <main>
@@ -408,6 +446,7 @@ DETAIL = """
 
   <h2>Maç Bağlamı<span class="rule"></span></h2>
   <div class="grid">
+    {% if has_injuries %}
     <div class="card">
       <div class="teams">Sakatlıklar &amp; Eksikler</div>
       {% for t in teams %}
@@ -423,6 +462,7 @@ DETAIL = """
       {% endfor %}
       <p class="scores">Yüzde, oyuncunun oynama ihtimalidir; model beklenen golü buna göre düzeltir.</p>
     </div>
+    {% endif %}
     <div class="card">
       <div class="teams">Dinlenme · Hakem · Hava</div>
       <table>
@@ -448,8 +488,8 @@ DETAIL = """
   son 5 ve son 10 maç kırılımlarıyla.</p>
   <div class="card">
     <table>
-      <tr><th></th><th class="r">{{ home }} (Evde)</th><th class="r">{{ away }} (Deplasmanda)</th></tr>
-      <tr><td>Son 10: G-B-M</td><td class="r">{{ cmp_h.w }}-{{ cmp_h.d }}-{{ cmp_h.l }}</td><td class="r">{{ cmp_a.w }}-{{ cmp_a.d }}-{{ cmp_a.l }}</td></tr>
+      <tr><th></th><th class="r"><span style="text-transform:none">{{ home }}</span> (Evde)</th><th class="r"><span style="text-transform:none">{{ away }}</span> (Deplasmanda)</th></tr>
+      <tr><td>Son {{ cmp_h.matches }}/{{ cmp_a.matches }} maç: G-B-M</td><td class="r">{{ cmp_h.w }}-{{ cmp_h.d }}-{{ cmp_h.l }}</td><td class="r">{{ cmp_a.w }}-{{ cmp_a.d }}-{{ cmp_a.l }}</td></tr>
       <tr><td>Puan/maç</td><td class="r">{{ "%.2f"|format(cmp_h.ppg) }}</td><td class="r">{{ "%.2f"|format(cmp_a.ppg) }}</td></tr>
       <tr><td>Gol (attığı/yediği)</td><td class="r">{{ num(cmp_h.gf) }}/{{ num(cmp_h.ga) }}</td><td class="r">{{ num(cmp_a.gf) }}/{{ num(cmp_a.ga) }}</td></tr>
       <tr><td>xG (attığı/yediği)</td><td class="r">{{ num(cmp_h.xgf) }}/{{ num(cmp_h.xga) }}</td><td class="r">{{ num(cmp_a.xgf) }}/{{ num(cmp_a.xga) }}</td></tr>
@@ -465,9 +505,9 @@ DETAIL = """
       <div style="margin:6px 0">{{ t.chips|safe }}</div>
       <div style="margin:4px 0 4px">{{ t.spark|safe }} <span class="scores">Elo seyri</span></div>
       <div class="tabs">
-        <button class="tab-btn active" data-tab="g{{ loop.index }}">Genel Son 10</button>
-        <button class="tab-btn" data-tab="v{{ loop.index }}">{{ t.venue_label }} Son 10</button>
-        <button class="tab-btn" data-tab="k{{ loop.index }}">Kırılımlar</button>
+        <button type="button" class="tab-btn active" data-tab="g{{ loop.index }}">Genel Son 10</button>
+        <button type="button" class="tab-btn" data-tab="v{{ loop.index }}">{{ t.venue_label }} Son 10</button>
+        <button type="button" class="tab-btn" data-tab="k{{ loop.index }}">Kırılımlar</button>
       </div>
       <div class="tab-pane active" id="g{{ loop.index }}">
         <div class="sumstrip">
@@ -518,9 +558,9 @@ DETAIL = """
         <table style="margin-top:10px">
           <tr><th>Rakip gücü</th><th class="r">G-B-M</th><th class="r">Puan/maç</th><th class="r">xG farkı</th></tr>
           <tr><td>Üst yarı rakipler</td><td class="r">{{ t.strength.vs_top.w }}-{{ t.strength.vs_top.d }}-{{ t.strength.vs_top.l }}</td>
-              <td class="r">{{ "%.2f"|format(t.strength.vs_top.ppg) }}</td><td class="r">{{ "%+.2f"|format(t.strength.vs_top.xgf - t.strength.vs_top.xga) }}</td></tr>
+              <td class="r">{{ "%.2f"|format(t.strength.vs_top.ppg) }}</td><td class="r">{{ t.strength.top_diff }}</td></tr>
           <tr><td>Alt yarı rakipler</td><td class="r">{{ t.strength.vs_bottom.w }}-{{ t.strength.vs_bottom.d }}-{{ t.strength.vs_bottom.l }}</td>
-              <td class="r">{{ "%.2f"|format(t.strength.vs_bottom.ppg) }}</td><td class="r">{{ "%+.2f"|format(t.strength.vs_bottom.xgf - t.strength.vs_bottom.xga) }}</td></tr>
+              <td class="r">{{ "%.2f"|format(t.strength.vs_bottom.ppg) }}</td><td class="r">{{ t.strength.bottom_diff }}</td></tr>
         </table>
         <div class="sumstrip" style="margin-top:10px">
           <span>Gol yemediği <b>{{ pct(t.genel.sum10.clean_sheet) }}</b></span>
@@ -535,14 +575,15 @@ DETAIL = """
 </main>
 <footer>Olasılıklar model tahminidir; hiçbir model kazancı garanti etmez.</footer>
 <script>
-document.querySelectorAll('.tab-btn').forEach(function(btn){
-  btn.addEventListener('click', function(){
-    var card = btn.closest('.card');
-    card.querySelectorAll('.tab-btn').forEach(function(b){b.classList.remove('active');});
-    card.querySelectorAll('.tab-pane').forEach(function(p){p.classList.remove('active');});
-    btn.classList.add('active');
-    document.getElementById(btn.dataset.tab).classList.add('active');
-  });
+document.addEventListener('click', function(ev){
+  var btn = ev.target.closest('.tab-btn');
+  if(!btn) return;
+  var card = btn.closest('.card');
+  card.querySelectorAll('.tab-btn').forEach(function(b){b.classList.remove('active');});
+  card.querySelectorAll('.tab-pane').forEach(function(p){p.classList.remove('active');});
+  btn.classList.add('active');
+  var pane = document.getElementById(btn.getAttribute('data-tab'));
+  if(pane) pane.classList.add('active');
 });
 function updCoupon(){
   var boxes=document.querySelectorAll('.pick-box:checked'), el=document.getElementById('coupon');
@@ -602,26 +643,30 @@ def market_groups(mk):
     for line in (0.5, 1.5, 2.5):
         goal_rows += [row(f"Ev Üst {line}"), row(f"Dep Üst {line}")]
     groups.append({"title": "Gol Marketleri", "rows": goal_rows})
-    ht_rows = [row("İY 1"), row("İY X"), row("İY 2")]
-    for line in (0.5, 1.5, 2.5):
-        ht_rows += pair(f"İY {line}", f"İY Üst {line}", f"İY Alt {line}")
-    ht_rows.append(row("İY KG Var"))
-    groups.append({"title": "İlk Yarı", "rows": ht_rows})
-    corner_rows = []
-    for line in (7.5, 8.5, 9.5, 10.5, 11.5, 12.5):
-        corner_rows += pair(f"Korner {line}", f"Korner Üst {line}", f"Korner Alt {line}")
-    groups.append({"title": "Korner", "rows": corner_rows})
-    card_rows = []
-    for line in (2.5, 3.5, 4.5, 5.5, 6.5):
-        card_rows += pair(f"Kart {line}", f"Kart Üst {line}", f"Kart Alt {line}")
-    groups.append({"title": "Kart", "rows": card_rows})
-    shot_rows = []
-    for line in (19.5, 21.5, 23.5, 25.5, 27.5):
-        shot_rows += pair(f"Şut {line}", f"Şut Üst {line}", f"Şut Alt {line}")
-    for k in sorted(m):
-        if k.startswith("Ev Şut Üst") or k.startswith("Dep Şut Üst"):
-            shot_rows.append(row(k))
-    groups.append({"title": "Şut", "rows": shot_rows})
+    if "İY 1" in m:
+        ht_rows = [row("İY 1"), row("İY X"), row("İY 2")]
+        for line in (0.5, 1.5, 2.5):
+            ht_rows += pair(f"İY {line}", f"İY Üst {line}", f"İY Alt {line}")
+        ht_rows.append(row("İY KG Var"))
+        groups.append({"title": "İlk Yarı", "rows": ht_rows})
+    if "Korner Üst 9.5" in m:
+        corner_rows = []
+        for line in (7.5, 8.5, 9.5, 10.5, 11.5, 12.5):
+            corner_rows += pair(f"Korner {line}", f"Korner Üst {line}", f"Korner Alt {line}")
+        groups.append({"title": "Korner", "rows": corner_rows})
+    if "Kart Üst 3.5" in m:
+        card_rows = []
+        for line in (2.5, 3.5, 4.5, 5.5, 6.5):
+            card_rows += pair(f"Kart {line}", f"Kart Üst {line}", f"Kart Alt {line}")
+        groups.append({"title": "Kart", "rows": card_rows})
+    if "Şut Üst 23.5" in m:
+        shot_rows = []
+        for line in (19.5, 21.5, 23.5, 25.5, 27.5):
+            shot_rows += pair(f"Şut {line}", f"Şut Üst {line}", f"Şut Alt {line}")
+        for k in sorted(m):
+            if k.startswith("Ev Şut Üst") or k.startswith("Dep Şut Üst"):
+                shot_rows.append(row(k))
+        groups.append({"title": "Şut", "rows": shot_rows})
     combo_keys = ["1 & Üst 2.5", "2 & Üst 2.5", "1 & KG Var", "2 & KG Var",
                   "KG Var & Üst 2.5", "1X & Alt 3.5", "X2 & Alt 3.5"]
     combo_rows = [row(k) for k in combo_keys]
@@ -646,10 +691,12 @@ def absentee_summary(injuries, home_id, away_id, by_id):
     return " · ".join(parts)
 
 
-@app.route("/")
-def index():
-    ensure_fresh()
-    s = _state
+def _base(code):
+    return "" if code == "E0" else f"/lig/{code}"
+
+
+def render_home(code):
+    s = ensure_fresh(code)
     pred, by_id, matches = s["pred"], s["by_id"], s["matches"]
     elo_table = []
     for t in sorted(by_id, key=lambda t: -pred.elo.ratings[t]):
@@ -673,8 +720,8 @@ def index():
                       "home_id": f["home"], "away_id": f["away"],
                       "elo_home": p["elo"]["home_rating"],
                       "elo_away": p["elo"]["away_rating"],
-                      "corners_total": mk["corners"]["expected_total"],
-                      "cards_total": mk["cards"]["expected_total"],
+                      "corners_total": mk["corners"]["expected_total"] if mk["corners"] else None,
+                      "cards_total": mk["cards"]["expected_total"] if mk["cards"] else None,
                       "recommendations": recs, "has_value": has_value,
                       "absentees": absentee_summary(s["injuries"], f["home"],
                                                     f["away"], by_id),
@@ -694,19 +741,37 @@ def index():
     return render_template_string(
         HOME, elo_table=elo_table, matches=cards, top_picks=top_picks,
         value_picks=value_picks, table=s["table"], bt=s["backtest"],
-        vb=s["value_bt"],
+        vb=s["value_bt"], league=s["meta"], league_code=code,
+        nav=league_nav(code), base=_base(code), use_xg=s["use_xg"],
+        has_odds=s["has_odds"],
         gw=gw_fixtures[0]["gw"] if gw_fixtures else "-",
         train_matches=len(matches),
         trained_at=s["trained_at"].astimezone().strftime("%d.%m %H:%M"), pct=pct)
 
 
-@app.route("/mac/<int:home_id>/<int:away_id>")
-def detail(home_id, away_id):
-    ensure_fresh()
-    s = _state
+@app.route("/")
+def index():
+    return render_home("E0")
+
+
+@app.route("/lig/<code>")
+def league_home(code):
+    if code not in M.LEAGUES:
+        return redirect(url_for("index"))
+    return render_home(code)
+
+
+def _diff_str(summary):
+    if not summary or summary.get("xgf") is None or summary.get("xga") is None:
+        return "—"
+    return f"{summary['xgf'] - summary['xga']:+.2f}"
+
+
+def render_detail(code, home_id, away_id):
+    s = ensure_fresh(code)
     pred, by_id, matches = s["pred"], s["by_id"], s["matches"]
     if home_id not in by_id or away_id not in by_id:
-        return redirect(url_for("index"))
+        return redirect(_base(code) or "/")
     odds = s["odds"].get((home_id, away_id))
     mk = M.markets(pred, home_id, away_id, odds=odds)
     p = mk["prediction"]
@@ -734,6 +799,10 @@ def detail(home_id, away_id):
     for tid, venue, label in [(home_id, "home", "Evde"), (away_id, "away", "Deplasmanda")]:
         g10 = M.team_match_list(matches, tid, 10)
         v10 = M.team_match_list(matches, tid, 10, venue=venue)
+        strength = M.strength_split(matches, tid, s["table_order"])
+        strength = {**strength,
+                    "top_diff": _diff_str(strength.get("vs_top")),
+                    "bottom_diff": _diff_str(strength.get("vs_bottom"))}
         analysis.append({
             "name": by_id[tid],
             "chips": form_chips(M.list_summary(g10)["form"]),
@@ -743,17 +812,21 @@ def detail(home_id, away_id):
                       "sum5": M.list_summary(g10[:5])},
             "venue": {"list": named(v10), "sum10": M.list_summary(v10),
                       "sum5": M.list_summary(v10[:5])},
-            "halves": M.half_splits(matches, tid),
-            "strength": M.strength_split(matches, tid, s["table_order"]),
+            "halves": M.half_splits(matches, tid) or
+                      {"h1_for": None, "h1_against": None,
+                       "h2_for": None, "h2_against": None},
+            "strength": strength,
         })
     h2h_key = tuple(sorted((home_id, away_id)))
     h2h = [{"home_name": by_id[g["home"]], "away_name": by_id[g["away"]],
             "hg": g["hg"], "ag": g["ag"], "date": g["date"]}
            for g in s["h2h"].get(h2h_key, [])][-5:][::-1]
-    weather = M.fetch_weather(by_id[home_id], kickoff) if kickoff else None
+    weather = M.fetch_weather(by_id[home_id], kickoff) if (kickoff and code == "E0") else None
     return render_template_string(
         DETAIL, home=by_id[home_id], away=by_id[away_id], p=p, fav=fav,
         when=when, teams=teams, groups=market_groups(mk),
+        league=s["meta"], league_code=code, nav=league_nav(code),
+        base=_base(code), has_injuries=bool(s["injuries"]),
         analysis=analysis, cmp_h=analysis[0]["venue"]["sum10"],
         cmp_a=analysis[1]["venue"]["sum10"],
         recommendations=enrich_recs(mk["recommendations"]),
@@ -765,10 +838,24 @@ def detail(home_id, away_id):
         pct=pct, num=num, fair=M.fair_odds)
 
 
+@app.route("/mac/<int:home_id>/<int:away_id>")
+def detail(home_id, away_id):
+    return render_detail("E0", home_id, away_id)
+
+
+@app.route("/lig/<code>/mac/<int:home_id>/<int:away_id>")
+def league_detail(code, home_id, away_id):
+    if code not in M.LEAGUES:
+        return redirect(url_for("index"))
+    return render_detail(code, home_id, away_id)
+
+
 @app.route("/api/elo")
 def api_elo():
-    ensure_fresh()
-    s = _state
+    code = request.args.get("league", "E0")
+    if code not in M.LEAGUES:
+        return jsonify({"error": "Lig bulunamadı"}), 400
+    s = ensure_fresh(code)
     return jsonify([{"team": s["by_id"][t], "elo": round(s["pred"].elo.ratings[t], 1),
                      "trend5": round(elo_trend(s["pred"], t), 1)}
                     for t in sorted(s["by_id"], key=lambda t: -s["pred"].elo.ratings[t])])
@@ -776,8 +863,10 @@ def api_elo():
 
 @app.route("/api/predict")
 def api_predict():
-    ensure_fresh()
-    s = _state
+    code = request.args.get("league", "E0")
+    if code not in M.LEAGUES:
+        return jsonify({"error": "Lig bulunamadı"}), 400
+    s = ensure_fresh(code)
     h = M.resolve_team(request.args.get("home", ""), s["by_name"])
     a = M.resolve_team(request.args.get("away", ""), s["by_name"])
     if h is None or a is None:
@@ -797,10 +886,17 @@ def api_predict():
 
 @app.route("/refresh")
 def refresh():
-    train(refresh=True)
+    train_league("E0", refresh=True)
     return redirect(url_for("index"))
 
 
+@app.route("/refresh/<code>")
+def refresh_league(code):
+    if code not in M.LEAGUES:
+        return redirect(url_for("index"))
+    train_league(code, refresh=True)
+    return redirect(_base(code) or "/")
+
+
 if __name__ == "__main__":
-    train()
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "8080")))

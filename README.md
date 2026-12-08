@@ -1,8 +1,23 @@
-# Premier Lig Bahis Modeli v5
+# Bahis Modeli v6 (Çok Ligli)
 
-Premier Lig verisiyle çalışan, profesyonel bahisçiler için tasarlanmış
+Premier Lig, Süper Lig, TFF 1. Lig, La Liga, Bundesliga, Serie A ve
+Ligue 1 verisiyle çalışan, profesyonel bahisçiler için tasarlanmış
 tahmin, market öneri ve value analiz sistemi.
 Canlı adres: https://pl-bahis-modeli.onrender.com
+
+## Ligler ve veri kaynakları
+
+| Lig | Sonuç + istatistik | Fikstür | Oran |
+|---|---|---|---|
+| Premier Lig | football-data.co.uk (xG dahil) + FPL API | FPL | fixtures.csv |
+| Süper Lig | football-data.co.uk (xG dahil) | fixtures.csv / TheSportsDB | fixtures.csv |
+| TFF 1. Lig | TheSportsDB (gol tabanlı model) | TheSportsDB | — |
+| La Liga / Bundesliga / Serie A / Ligue 1 | football-data.co.uk (xG dahil) | fixtures.csv / TheSportsDB | fixtures.csv |
+
+Backend, tüm kaynakları 6 saatte bir otomatik çeker (veri toplayıcı);
+sakatlık düzeltmesi yalnızca Premier Lig'de (FPL oyuncu verisi) vardır.
+TFF 1. Lig'de xG/şut/korner verisi olmadığından model gol tabanlı
+çalışır ve korner/kart/şut/ilk-yarı marketleri gösterilmez.
 
 ## Modelin katmanları
 

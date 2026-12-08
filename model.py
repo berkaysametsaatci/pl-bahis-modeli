@@ -33,6 +33,8 @@ import json
 import math
 import os
 import sys
+import time
+import unicodedata
 from datetime import datetime, timezone
 
 import numpy as np
@@ -195,11 +197,11 @@ def supplement_with_fpl(matches, fpl, by_id):
     return sorted(matches + extra, key=lambda m: m["date"])
 
 
-def parse_odds(odds_rows, name_to_id):
+def parse_odds(odds_rows, name_to_id, div="E0"):
     """fixtures.csv oranlarını (ev, dep) -> oran sözlüğü olarak verir."""
     out = {}
     for r in odds_rows:
-        if r.get("Div") != "E0":
+        if r.get("Div") != div:
             continue
         hname = ALIASES.get(r["HomeTeam"], r["HomeTeam"])
         aname = ALIASES.get(r["AwayTeam"], r["AwayTeam"])
@@ -263,6 +265,267 @@ def resolve_team(name, by_name):
     return hits[0] if len(hits) == 1 else None
 
 
+# ------------------------------------------------------------- çok lig katmanı
+# fd: football-data.co.uk lig kodu (sonuç + xG + şut/korner/kart + oran)
+# tsdb: TheSportsDB lig id'si (fikstür/sonuç; TFF 1. Lig'in tek ücretsiz kaynağı)
+LEAGUES = {
+    "E0":  {"name": "Premier Lig", "country": "İngiltere", "fd": "E0", "tsdb": None, "fpl": True},
+    "T1":  {"name": "Süper Lig", "country": "Türkiye", "fd": "T1", "tsdb": 4339, "fpl": False},
+    "T2":  {"name": "TFF 1. Lig", "country": "Türkiye", "fd": None, "tsdb": 4676, "fpl": False},
+    "SP1": {"name": "La Liga", "country": "İspanya", "fd": "SP1", "tsdb": 4335, "fpl": False},
+    "D1":  {"name": "Bundesliga", "country": "Almanya", "fd": "D1", "tsdb": 4331, "fpl": False},
+    "I1":  {"name": "Serie A", "country": "İtalya", "fd": "I1", "tsdb": 4332, "fpl": False},
+    "F1":  {"name": "Ligue 1", "country": "Fransa", "fd": "F1", "tsdb": 4334, "fpl": False},
+}
+SEASON = "2627"
+PREV_SEASON = "2526"
+TSDB_KEY = "123"
+TSDB_SEASON = "2026-2027"
+TSDB_PREV_SEASON = "2025-2026"
+
+
+def _league_file(code, kind):
+    return os.path.join(DATA_DIR, f"league_{code}_{kind}.csv")
+
+
+def _download(url, path):
+    r = requests.get(url, headers=HEADERS, timeout=30)
+    r.raise_for_status()
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(r.text)
+
+
+def fetch_league_files(code):
+    """Ligin ham dosyalarını indirir (fd csv'leri + ortak fixtures.csv)."""
+    meta = LEAGUES[code]
+    if meta["fpl"]:
+        fetch_all()
+        return
+    if meta["fd"]:
+        _download(f"https://www.football-data.co.uk/mmz4281/{SEASON}/{meta['fd']}.csv",
+                  _league_file(code, "cur"))
+        _download(f"https://www.football-data.co.uk/mmz4281/{PREV_SEASON}/{meta['fd']}.csv",
+                  _league_file(code, "prev"))
+    _download(ODDS_URL, ODDS_FILE)
+
+
+def tsdb_events(league_id, season, refresh=False):
+    """TheSportsDB'den tur tur tüm sezon maçlarını çeker (önbellekli)."""
+    path = os.path.join(DATA_DIR, f"tsdb_{league_id}_{season}.json")
+    if os.path.exists(path) and not refresh:
+        with open(path, encoding="utf-8") as fh:
+            cached = json.load(fh)
+        if len(cached) >= 50:
+            return cached
+    events = []
+    for rnd in range(1, 45):
+        evs = []
+        for attempt in range(2):
+            try:
+                r = requests.get(
+                    f"https://www.thesportsdb.com/api/v1/json/{TSDB_KEY}/eventsround.php",
+                    params={"id": league_id, "r": rnd, "s": season},
+                    headers=HEADERS, timeout=20)
+                evs = (r.json() or {}).get("events") or []
+                break
+            except Exception:
+                if attempt == 0:
+                    time.sleep(2)
+        if not evs:
+            if rnd > 3:
+                break
+            continue
+        events.extend(evs)
+        time.sleep(0.3)
+    if len(events) >= 50:
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(events, fh)
+        return events
+    # çekim yetersizse (örn. hız sınırı) varsa önbelleği kullan
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as fh:
+            cached = json.load(fh)
+        if len(cached) > len(events):
+            return cached
+    return events
+
+
+def _tsdb_match(e, name_to_id):
+    """TheSportsDB maçını model maç sözlüğüne çevirir (oynanmışsa)."""
+    h, a = e.get("strHomeTeam"), e.get("strAwayTeam")
+    if h not in name_to_id or a not in name_to_id:
+        return None
+    if e.get("intHomeScore") is None or e.get("intAwayScore") is None:
+        return None
+    try:
+        dt = datetime.strptime(e["dateEvent"], "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    except Exception:
+        return None
+    return {"home": name_to_id[h], "away": name_to_id[a],
+            "hg": int(e["intHomeScore"]), "ag": int(e["intAwayScore"]),
+            "hthg": None, "htag": None, "hxg": None, "axg": None,
+            "hs": None, "as": None, "hst": None, "ast": None,
+            "hc": None, "ac": None, "hy": None, "ay": None, "hr": None,
+            "ar": None, "hcards": None, "acards": None, "referee": None,
+            "odds": {}, "date": dt}
+
+
+def _assign_rounds(fixtures):
+    """Fikstüre hafta numarası atar: ilk maçtan itibaren 7 günlük bloklar;
+    ilk blok 8 maçtan azsa pencere genişletilir."""
+    fixtures = sorted(fixtures, key=lambda f: f["kickoff"])
+    if not fixtures:
+        return fixtures
+    t0 = datetime.fromisoformat(fixtures[0]["kickoff"].replace("Z", "+00:00"))
+    window = 7
+    while window <= 14:
+        n = sum(1 for f in fixtures
+                if (datetime.fromisoformat(f["kickoff"].replace("Z", "+00:00")) - t0).days < window)
+        if n >= 8:
+            break
+        window += 3
+    for f in fixtures:
+        dt = datetime.fromisoformat(f["kickoff"].replace("Z", "+00:00"))
+        f["gw"] = 1 + int((dt - t0).days // window)
+    return fixtures
+
+
+def _norm_name(s):
+    """Takım adını karşılaştırma için sadeleştirir (aksan/boşluk farkları)."""
+    s = unicodedata.normalize("NFKD", s or "")
+    s = "".join(ch for ch in s if not unicodedata.combining(ch))
+    s = s.replace("ı", "i").replace("İ", "i")
+    return "".join(ch for ch in s.lower() if ch.isalnum())
+
+
+TSDB_ALIASES = {"amed": "Amedspor", "istanbulbasaksehir": "Buyuksehyr",
+                "basaksehir": "Buyuksehyr",
+                "athleticbilbao": "Ath Bilbao", "atleticomadrid": "Ath Madrid",
+                "celtavigo": "Celta", "deportivoalaves": "Alaves",
+                "deportivodeacoruna": "La Coruna", "espanyol": "Espanol",
+                "racingdesantander": "Santander", "rayovallecano": "Vallecano",
+                "realbetis": "Betis", "realsociedad": "Sociedad",
+                "bayerleverkusen": "Leverkusen", "borussiadortmund": "Dortmund",
+                "borussiamonchengladbach": "M'gladbach",
+                "eintrachtfrankfurt": "Ein Frankfurt", "koln": "FC Koln",
+                "acmilan": "Milan", "intermilan": "Inter",
+                "parissaintgermain": "Paris SG"}
+
+
+def _tsdb_name_map(name_to_id):
+    """TSDB takım adını fd kaydına bağlayan normalize harita."""
+    norm = {_norm_name(n): i for n, i in name_to_id.items()}
+    for alias, fd_name in TSDB_ALIASES.items():
+        if fd_name in name_to_id:
+            norm[alias] = name_to_id[fd_name]
+    return norm
+
+
+def build_league(code, refresh=False):
+    """Ligi eğitir ve web katmanının beklediği durum sözlüğünü döndürür."""
+    meta = LEAGUES[code]
+    if meta["fpl"]:
+        fpl, rows, odds_rows, prev_rows = load_data(refresh=refresh)
+        by_id, by_name, name_to_id = team_maps(fpl)
+        matches = supplement_with_fpl(parse_matches(rows, name_to_id), fpl, by_id)
+        pred = Predictor(by_id.keys(), use_xg=True).fit(matches)
+        injuries = injury_report(fpl.get("players", []), by_id.keys())
+        pred.set_injuries(injuries)
+        return {"code": code, "meta": meta, "pred": pred, "by_id": by_id,
+                "by_name": by_name, "matches": matches,
+                "fixtures": upcoming_fixtures(fpl),
+                "odds": parse_odds(odds_rows, name_to_id, div="E0"),
+                "h2h": parse_h2h(prev_rows, matches, name_to_id),
+                "injuries": injuries, "use_xg": True, "has_odds": True}
+
+    cur_path = _league_file(code, "cur") if meta["fd"] else None
+    if refresh or (cur_path and not os.path.exists(cur_path)) or \
+            not os.path.exists(ODDS_FILE):
+        fetch_league_files(code)
+    odds_rows = _read_csv(ODDS_FILE)
+
+    if meta["fd"]:
+        rows = _read_csv(cur_path)
+        prev_rows = _read_csv(_league_file(code, "prev"))
+        names = sorted({r["HomeTeam"] for r in rows if r.get("HomeTeam")} |
+                       {r["AwayTeam"] for r in rows if r.get("AwayTeam")})
+        name_to_id = {n: i + 1 for i, n in enumerate(names)}
+        by_id = {i: n for n, i in name_to_id.items()}
+        matches = parse_matches(rows, name_to_id)
+        use_xg = any(m["hxg"] is not None for m in matches)
+        # fikstür: fixtures.csv'de varsa oradan, yoksa TSDB'den
+        fixtures = []
+        for r in odds_rows:
+            if r.get("Div") != meta["fd"]:
+                continue
+            h, a = r.get("HomeTeam"), r.get("AwayTeam")
+            if h not in name_to_id or a not in name_to_id:
+                continue
+            try:
+                dt = datetime.strptime(f"{r['Date']} {r.get('Time') or '15:00'}",
+                                       "%d/%m/%Y %H:%M").replace(tzinfo=timezone.utc)
+            except Exception:
+                continue
+            fixtures.append({"home": name_to_id[h], "away": name_to_id[a],
+                             "kickoff": dt.isoformat()})
+        odds = parse_odds(odds_rows, name_to_id, div=meta["fd"])
+        _today = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0,
+                                                    microsecond=0)
+        fixtures = [f for f in fixtures
+                    if datetime.fromisoformat(f["kickoff"].replace("Z", "+00:00")) >= _today]
+        if len(fixtures) < 4 and meta["tsdb"]:
+            # fixtures.csv gecikmişse TSDB fikstürüyle tamamla
+            norm = _tsdb_name_map(name_to_id)
+            seen = {(f["home"], f["away"]) for f in fixtures}
+            for e in tsdb_events(meta["tsdb"], TSDB_SEASON, refresh=refresh):
+                h = norm.get(_norm_name(e.get("strHomeTeam") or ""))
+                a = norm.get(_norm_name(e.get("strAwayTeam") or ""))
+                if h and a and e.get("intHomeScore") is None and (h, a) not in seen:
+                    fixtures.append({"home": h, "away": a,
+                                     "kickoff": f"{e['dateEvent']}T{e.get('strTime') or '15:00:00'}+00:00"})
+        h2h = parse_h2h(prev_rows, matches, name_to_id)
+    else:
+        events = tsdb_events(meta["tsdb"], TSDB_SEASON, refresh=refresh)
+        prev_events = tsdb_events(meta["tsdb"], TSDB_PREV_SEASON, refresh=refresh)
+        names = sorted({e["strHomeTeam"] for e in events} |
+                       {e["strAwayTeam"] for e in events})
+        name_to_id = {n: i + 1 for i, n in enumerate(names)}
+        by_id = {i: n for n, i in name_to_id.items()}
+        matches = sorted((m for m in (_tsdb_match(e, name_to_id) for e in events)
+                          if m), key=lambda m: m["date"])
+        use_xg = False
+        fixtures = [{"home": name_to_id[e["strHomeTeam"]],
+                     "away": name_to_id[e["strAwayTeam"]],
+                     "kickoff": f"{e['dateEvent']}T{e.get('strTime') or '15:00:00'}+00:00"}
+                    for e in events if e.get("intHomeScore") is None
+                    and e.get("strHomeTeam") in name_to_id]
+        odds = {}
+        h2h = {}
+        for e in prev_events:
+            m = _tsdb_match(e, name_to_id)
+            if m:
+                key = tuple(sorted((m["home"], m["away"])))
+                h2h.setdefault(key, []).append(
+                    {"home": m["home"], "away": m["away"], "hg": m["hg"],
+                     "ag": m["ag"], "date": m["date"].strftime("%d/%m/%Y")})
+        for m in matches:
+            key = tuple(sorted((m["home"], m["away"])))
+            h2h.setdefault(key, []).append(
+                {"home": m["home"], "away": m["away"], "hg": m["hg"],
+                 "ag": m["ag"], "date": m["date"].strftime("%d/%m/%Y")})
+
+    by_name = {n.lower(): i for n, i in name_to_id.items()}
+    now = datetime.now(timezone.utc)
+    fixtures = [f for f in fixtures
+                if datetime.fromisoformat(f["kickoff"].replace("Z", "+00:00"))
+                >= now.replace(hour=0, minute=0, second=0, microsecond=0)]
+    pred = Predictor(by_id.keys(), use_xg=use_xg).fit(matches)
+    return {"code": code, "meta": meta, "pred": pred, "by_id": by_id,
+            "by_name": by_name, "matches": matches,
+            "fixtures": _assign_rounds(fixtures), "odds": odds, "h2h": h2h,
+            "injuries": {}, "use_xg": use_xg, "has_odds": bool(odds)}
+
+
 # ------------------------------------------------------------------- Elo
 def gd_multiplier(gd):
     gd = abs(gd)
@@ -311,17 +574,19 @@ class Elo:
 
 # ------------------------------------------------------- xG hücum/savunma
 class XGRatings:
-    """xG üzerinden yinelemeli ölçekleme ile hücum/savunma güçleri."""
+    """xG (yoksa gol) üzerinden yinelemeli ölçekleme ile hücum/savunma güçleri."""
 
-    def __init__(self, team_ids, half_life=XG_HALF_LIFE):
+    def __init__(self, team_ids, half_life=XG_HALF_LIFE, use_xg=True):
         self.teams = list(team_ids)
         self.half_life = half_life
+        self.hk, self.ak = ("hxg", "axg") if use_xg else ("hg", "ag")
+        self.shrink = 0.0 if use_xg else 0.25  # gol gürültüsüne karşı büzülme
 
     def fit(self, matches, ref=None):
         ref = ref or (matches[-1]["date"] if matches else datetime.now(timezone.utc))
         self.att = {t: 1.0 for t in self.teams}
         self.dfn = {t: 1.0 for t in self.teams}
-        played = [m for m in matches if m["hxg"] is not None]
+        played = [m for m in matches if m.get(self.hk) is not None]
         if not played:
             self.base = 1.35
             return self
@@ -330,7 +595,7 @@ class XGRatings:
             age = max((ref - m["date"]).total_seconds() / 86400, 0)
             w[id(m)] = 0.5 ** (age / self.half_life) if self.half_life else 1.0
         total_w = sum(w.values())
-        self.base = sum(w[id(m)] * (m["hxg"] + m["axg"]) for m in played) / (2 * total_w)
+        self.base = sum(w[id(m)] * (m[self.hk] + m[self.ak]) for m in played) / (2 * total_w)
         for _ in range(60):
             new_att, new_dfn = {}, {}
             for t in self.teams:
@@ -338,11 +603,11 @@ class XGRatings:
                 for m in played:
                     mw = w[id(m)]
                     if m["home"] == t:
-                        num_a += mw * m["hxg"]; den_a += mw * self.base * self.dfn[m["away"]]
-                        num_d += mw * m["axg"]; den_d += mw * self.base * self.att[m["away"]]
+                        num_a += mw * m[self.hk]; den_a += mw * self.base * self.dfn[m["away"]]
+                        num_d += mw * m[self.ak]; den_d += mw * self.base * self.att[m["away"]]
                     elif m["away"] == t:
-                        num_a += mw * m["axg"]; den_a += mw * self.base * self.dfn[m["home"]]
-                        num_d += mw * m["hxg"]; den_d += mw * self.base * self.att[m["home"]]
+                        num_a += mw * m[self.ak]; den_a += mw * self.base * self.dfn[m["home"]]
+                        num_d += mw * m[self.hk]; den_d += mw * self.base * self.att[m["home"]]
                 new_att[t] = num_a / den_a if den_a else 1.0
                 new_dfn[t] = num_d / den_d if den_d else 1.0
             # ortalamaları 1'e normalize et
@@ -350,6 +615,9 @@ class XGRatings:
             md = sum(new_dfn.values()) / len(new_dfn)
             self.att = {t: v / ma for t, v in new_att.items()}
             self.dfn = {t: v / md for t, v in new_dfn.items()}
+        if self.shrink:
+            self.att = {t: 1 + (v - 1) * (1 - self.shrink) for t, v in self.att.items()}
+            self.dfn = {t: 1 + (v - 1) * (1 - self.shrink) for t, v in self.dfn.items()}
         return self
 
     def expected_xg(self, home, away, home_boost=1.12):
@@ -417,22 +685,29 @@ def _tau(hg, ag, lam, mu, rho=DC_RHO):
 
 
 class Predictor:
-    def __init__(self, team_ids, blend_w=BLEND_W, elo_k=ELO_K, elo_home=ELO_HOME):
+    def __init__(self, team_ids, blend_w=BLEND_W, elo_k=ELO_K, elo_home=ELO_HOME,
+                 use_xg=True):
         self.team_ids = list(team_ids)
         self.blend_w = blend_w
         self.elo_k = elo_k
         self.elo_home = elo_home
+        self.use_xg = use_xg
 
     def fit(self, matches):
         self.matches = matches
         self.elo = Elo(self.team_ids, k=self.elo_k, home_adv=self.elo_home).fit(matches)
-        self.xg = XGRatings(self.team_ids).fit(matches)
+        self.xg = XGRatings(self.team_ids, use_xg=self.use_xg).fit(matches)
         self.corners = CornerRatings(self.team_ids).fit(matches)
         self.cards = CountRatings(self.team_ids, "hcards", "acards").fit(matches)
         self.shots = CountRatings(self.team_ids, "hs", "as").fit(matches)
         self.ref_factors = referee_card_factors(matches)
         self.ht = ht_ratios(matches, self.team_ids)
         self.injuries = {}
+        # veri varlığı: olmayan marketler üretilmez
+        self.has_corners = any(m.get("hc") is not None for m in matches)
+        self.has_cards = any(m.get("hcards") is not None for m in matches)
+        self.has_shots = any(m.get("hs") is not None for m in matches)
+        self.has_ht = any(m.get("hthg") is not None for m in matches)
         return self
 
     def set_injuries(self, report):
@@ -781,7 +1056,7 @@ def value_rows(mk, odds):
     return rows
 
 
-def value_backtest(matches, team_ids, weeks=6, edge=0.05):
+def value_backtest(matches, team_ids, weeks=6, edge=0.05, use_xg=True):
     """Kapanış oranlarıyla (Avg) value stratejisinin geriye dönük testi."""
     start = matches[0]["date"]
     def wk(m):
@@ -795,7 +1070,7 @@ def value_backtest(matches, team_ids, weeks=6, edge=0.05):
         test = [m for m in matches if wk(m) == w]
         if len(train) < 40:
             continue
-        pred = Predictor(team_ids).fit(train)
+        pred = Predictor(team_ids, use_xg=use_xg).fit(train)
         for m in test:
             o = m.get("odds") or {}
             if not o.get("avg_h"):
@@ -885,34 +1160,36 @@ def markets(pred, home, away, odds=None):
         diff = idx_h - idx_a + line
         m[f"AH Ev {line:+.1f}"] = s(diff > 0)
         m[f"AH Dep {-line:+.1f}"] = s(diff < 0)
-    # ilk yarı
-    league_r, ht_att, ht_dfn = pred.ht
-    r_h = (ht_att[home] + ht_dfn[away]) / 2
-    r_a = (ht_att[away] + ht_dfn[home]) / 2
-    lam1, mu1 = lam * r_h, mu * r_a
-    mat1 = _score_matrix(lam1, mu1, rho=0.0)  # İY'de DC düzeltmesi uygulanmaz
-    tot1 = total
-    m["İY 1"] = float(np.tril(mat1, -1).sum())
-    m["İY X"] = float(np.trace(mat1))
-    m["İY 2"] = float(np.triu(mat1, 1).sum())
-    for line in (0.5, 1.5, 2.5):
-        m[f"İY Üst {line}"] = float(mat1[tot1 > line].sum())
-        m[f"İY Alt {line}"] = 1 - m[f"İY Üst {line}"]
-    m["İY KG Var"] = float(mat1[1:, 1:].sum())
-    # İY/MS kombineleri (2. yarı bağımsız Poisson)
-    lam2, mu2 = max(lam - lam1, 0.01), max(mu - mu1, 0.01)
-    mat2 = _score_matrix(lam2, mu2)
-    htft = {}
-    for h1 in range(6):
-        for a1 in range(6):
-            ht_res = "1" if h1 > a1 else ("X" if h1 == a1 else "2")
-            for h2 in range(6):
-                for a2 in range(6):
-                    ft_res = "1" if h1 + h2 > a1 + a2 else ("X" if h1 + h2 == a1 + a2 else "2")
-                    key = f"{ht_res}/{ft_res}"
-                    htft[key] = htft.get(key, 0.0) + mat1[h1, a1] * mat2[h2, a2]
-    for k, v in htft.items():
-        m[f"İY/MS {k}"] = float(v)
+    # ilk yarı (veri varsa)
+    lam1 = mu1 = None
+    if pred.has_ht:
+        league_r, ht_att, ht_dfn = pred.ht
+        r_h = (ht_att[home] + ht_dfn[away]) / 2
+        r_a = (ht_att[away] + ht_dfn[home]) / 2
+        lam1, mu1 = lam * r_h, mu * r_a
+        mat1 = _score_matrix(lam1, mu1, rho=0.0)  # İY'de DC düzeltmesi uygulanmaz
+        tot1 = total
+        m["İY 1"] = float(np.tril(mat1, -1).sum())
+        m["İY X"] = float(np.trace(mat1))
+        m["İY 2"] = float(np.triu(mat1, 1).sum())
+        for line in (0.5, 1.5, 2.5):
+            m[f"İY Üst {line}"] = float(mat1[tot1 > line].sum())
+            m[f"İY Alt {line}"] = 1 - m[f"İY Üst {line}"]
+        m["İY KG Var"] = float(mat1[1:, 1:].sum())
+        # İY/MS kombineleri (2. yarı bağımsız Poisson)
+        lam2, mu2 = max(lam - lam1, 0.01), max(mu - mu1, 0.01)
+        mat2 = _score_matrix(lam2, mu2)
+        htft = {}
+        for h1 in range(6):
+            for a1 in range(6):
+                ht_res = "1" if h1 > a1 else ("X" if h1 == a1 else "2")
+                for h2 in range(6):
+                    for a2 in range(6):
+                        ft_res = "1" if h1 + h2 > a1 + a2 else ("X" if h1 + h2 == a1 + a2 else "2")
+                        key = f"{ht_res}/{ft_res}"
+                        htft[key] = htft.get(key, 0.0) + mat1[h1, a1] * mat2[h2, a2]
+        for k, v in htft.items():
+            m[f"İY/MS {k}"] = float(v)
     # kombineler
     m["1 & Üst 2.5"] = s((idx_h > idx_a) & (total > 2.5))
     m["2 & Üst 2.5"] = s((idx_a > idx_h) & (total > 2.5))
@@ -921,38 +1198,39 @@ def markets(pred, home, away, odds=None):
     m["KG Var & Üst 2.5"] = s((idx_h >= 1) & (idx_a >= 1) & (total > 2.5))
     m["1X & Alt 3.5"] = s((idx_h >= idx_a) & (total < 3.5))
     m["X2 & Alt 3.5"] = s((idx_a >= idx_h) & (total < 3.5))
-    # korner
-    corners = pred.corners.total_probs(home, away)
-    for line, pr in corners["lines"].items():
-        m[f"Korner Üst {line}"] = pr["over"]
-        m[f"Korner Alt {line}"] = pr["under"]
-    # kart (hakem faktörüyle)
-    cards = pred.cards.total_probs(home, away, lines=(2.5, 3.5, 4.5, 5.5, 6.5))
+    # korner / kart / şut (veri varsa)
+    corners = cards = shots = None
     ref_name = (odds or {}).get("referee") if odds else None
     ref_factor = 1.0
-    if ref_name and ref_name in pred.ref_factors:
-        ref_factor = 0.5 + 0.5 * pred.ref_factors[ref_name]["factor"]
+    if pred.has_corners:
+        corners = pred.corners.total_probs(home, away)
+        for line, pr in corners["lines"].items():
+            m[f"Korner Üst {line}"] = pr["over"]
+            m[f"Korner Alt {line}"] = pr["under"]
+    if pred.has_cards:
         cards = pred.cards.total_probs(home, away, lines=(2.5, 3.5, 4.5, 5.5, 6.5))
-        mu_c = cards["expected_total"] * ref_factor
-        cards["lines"] = pred.cards._nb_probs(mu_c, (2.5, 3.5, 4.5, 5.5, 6.5))
-        cards["expected_total"] = mu_c
-    for line, pr in cards["lines"].items():
-        m[f"Kart Üst {line}"] = pr["over"]
-        m[f"Kart Alt {line}"] = pr["under"]
-    # şut
-    shots = pred.shots.total_probs(home, away, lines=(19.5, 21.5, 23.5, 25.5, 27.5))
-    for line, pr in shots["lines"].items():
-        m[f"Şut Üst {line}"] = pr["over"]
-        m[f"Şut Alt {line}"] = pr["under"]
-    eh_s, ea_s = pred.shots.expected(home, away)
-    for label, mu_t in (("Ev Şut", eh_s), ("Dep Şut", ea_s)):
-        base_line = math.floor(mu_t) + 0.5
-        for line in (base_line - 2, base_line, base_line + 2):
-            if line < 0.5:
-                continue
-            pr = pred.shots._nb_probs(mu_t, (line,))[line]
-            m[f"{label} Üst {line}"] = pr["over"]
-            m[f"{label} Alt {line}"] = pr["under"]
+        if ref_name and ref_name in pred.ref_factors:
+            ref_factor = 0.5 + 0.5 * pred.ref_factors[ref_name]["factor"]
+            mu_c = cards["expected_total"] * ref_factor
+            cards["lines"] = pred.cards._nb_probs(mu_c, (2.5, 3.5, 4.5, 5.5, 6.5))
+            cards["expected_total"] = mu_c
+        for line, pr in cards["lines"].items():
+            m[f"Kart Üst {line}"] = pr["over"]
+            m[f"Kart Alt {line}"] = pr["under"]
+    if pred.has_shots:
+        shots = pred.shots.total_probs(home, away, lines=(19.5, 21.5, 23.5, 25.5, 27.5))
+        for line, pr in shots["lines"].items():
+            m[f"Şut Üst {line}"] = pr["over"]
+            m[f"Şut Alt {line}"] = pr["under"]
+        eh_s, ea_s = pred.shots.expected(home, away)
+        for label, mu_t in (("Ev Şut", eh_s), ("Dep Şut", ea_s)):
+            base_line = math.floor(mu_t) + 0.5
+            for line in (base_line - 2, base_line, base_line + 2):
+                if line < 0.5:
+                    continue
+                pr = pred.shots._nb_probs(mu_t, (line,))[line]
+                m[f"{label} Üst {line}"] = pr["over"]
+                m[f"{label} Alt {line}"] = pr["under"]
 
     # --- öneri seçimi ---
     candidates = []
@@ -971,17 +1249,20 @@ def markets(pred, home, away, odds=None):
     add("Üst 1.5", m["Üst 1.5"], 0.76)
     add("KG Var" if m["KG Var"] >= m["KG Yok"] else "KG Yok",
         max(m["KG Var"], m["KG Yok"]), 0.58)
-    add("İY Üst 0.5", m["İY Üst 0.5"], 0.66)
-    add("İY Alt 1.5", m["İY Alt 1.5"], 0.64)
-    best_ht = max((m["İY 1"], "İY 1"), (m["İY X"], "İY X"), (m["İY 2"], "İY 2"))
-    add(best_ht[1], best_ht[0], 0.50)
-    add("Korner Üst 9.5" if m["Korner Üst 9.5"] >= m["Korner Alt 9.5"] else "Korner Alt 9.5",
-        max(m["Korner Üst 9.5"], m["Korner Alt 9.5"]), 0.58)
-    add("Korner Alt 10.5", m["Korner Alt 10.5"], 0.66)
-    add("Korner Üst 8.5", m["Korner Üst 8.5"], 0.68)
-    add("Kart Üst 3.5" if m["Kart Üst 3.5"] >= m["Kart Alt 3.5"] else "Kart Alt 3.5",
-        max(m["Kart Üst 3.5"], m["Kart Alt 3.5"]), 0.60)
-    add("Kart Alt 4.5", m["Kart Alt 4.5"], 0.66)
+    if pred.has_ht:
+        add("İY Üst 0.5", m["İY Üst 0.5"], 0.66)
+        add("İY Alt 1.5", m["İY Alt 1.5"], 0.64)
+        best_ht = max((m["İY 1"], "İY 1"), (m["İY X"], "İY X"), (m["İY 2"], "İY 2"))
+        add(best_ht[1], best_ht[0], 0.50)
+    if pred.has_corners:
+        add("Korner Üst 9.5" if m["Korner Üst 9.5"] >= m["Korner Alt 9.5"] else "Korner Alt 9.5",
+            max(m["Korner Üst 9.5"], m["Korner Alt 9.5"]), 0.58)
+        add("Korner Alt 10.5", m["Korner Alt 10.5"], 0.66)
+        add("Korner Üst 8.5", m["Korner Üst 8.5"], 0.68)
+    if pred.has_cards:
+        add("Kart Üst 3.5" if m["Kart Üst 3.5"] >= m["Kart Alt 3.5"] else "Kart Alt 3.5",
+            max(m["Kart Üst 3.5"], m["Kart Alt 3.5"]), 0.60)
+        add("Kart Alt 4.5", m["Kart Alt 4.5"], 0.66)
     for combo in ("1 & Üst 2.5", "2 & Üst 2.5", "1 & KG Var", "2 & KG Var",
                   "KG Var & Üst 2.5", "1X & Alt 3.5", "X2 & Alt 3.5"):
         add(combo, m[combo], 0.46)
