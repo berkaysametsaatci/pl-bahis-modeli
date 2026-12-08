@@ -59,7 +59,7 @@ def train_league(code, refresh=False):
 
 def ensure_fresh(code):
     s = _leagues.get(code)
-    if s is None:
+    if s is None or not s["matches"]:
         return train_league(code)
     age = (datetime.now(timezone.utc) - s["trained_at"]).total_seconds()
     if age > 6 * 3600:
@@ -69,10 +69,15 @@ def ensure_fresh(code):
 
 def _warm_all():
     for code in M.LEAGUES:
-        try:
-            train_league(code)
-        except Exception:
-            pass
+        for attempt in range(4):
+            try:
+                state = train_league(code)
+                if state["matches"]:
+                    break
+            except Exception:
+                pass
+            import time as _t
+            _t.sleep(45)
 
 
 threading.Thread(target=_warm_all, daemon=True).start()

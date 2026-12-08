@@ -310,17 +310,28 @@ def fetch_league_files(code):
 
 
 def tsdb_events(league_id, season, refresh=False):
-    """TheSportsDB'den tur tur tüm sezon maçlarını çeker (önbellekli)."""
+    """TheSportsDB'den tur tur tüm sezon maçlarını çeker (önbellekli, devamlı)."""
     path = os.path.join(DATA_DIR, f"tsdb_{league_id}_{season}.json")
-    if os.path.exists(path) and not refresh:
-        with open(path, encoding="utf-8") as fh:
-            cached = json.load(fh)
-        if len(cached) >= 50:
-            return cached
-    events = []
+    cached, done_rounds = [], set()
+    if os.path.exists(path):
+        try:
+            with open(path, encoding="utf-8") as fh:
+                data = json.load(fh)
+            if isinstance(data, dict):
+                cached, done_rounds = data.get("events", []), set(data.get("rounds", []))
+            else:
+                cached = data
+        except Exception:
+            cached, done_rounds = [], set()
+    if cached and not refresh and len(done_rounds) >= 10:
+        return cached
+    events = list(cached)
+    empty_streak = 0
     for rnd in range(1, 45):
+        if rnd in done_rounds and not refresh:
+            continue
         evs = []
-        for attempt in range(2):
+        for attempt in range(3):
             try:
                 r = requests.get(
                     f"https://www.thesportsdb.com/api/v1/json/{TSDB_KEY}/eventsround.php",
@@ -329,25 +340,38 @@ def tsdb_events(league_id, season, refresh=False):
                 evs = (r.json() or {}).get("events") or []
                 break
             except Exception:
-                if attempt == 0:
-                    time.sleep(2)
+                time.sleep(2 + attempt * 3)
         if not evs:
-            if rnd > 3:
+            empty_streak += 1
+            if rnd > 3 and empty_streak >= 3:
                 break
             continue
+        empty_streak = 0
         events.extend(evs)
-        time.sleep(0.3)
-    if len(events) >= 50:
+        done_rounds.add(rnd)
+        # ilerlemeyi kaydet: yeniden başlatmada kaldığı yerden devam eder
         with open(path, "w", encoding="utf-8") as fh:
-            json.dump(events, fh)
-        return events
-    # çekim yetersizse (örn. hız sınırı) varsa önbelleği kullan
-    if os.path.exists(path):
-        with open(path, encoding="utf-8") as fh:
-            cached = json.load(fh)
-        if len(cached) > len(events):
-            return cached
+            json.dump({"events": events, "rounds": sorted(done_rounds)}, fh)
+        time.sleep(1.0)
     return events
+
+
+def tsdb_next_fixtures(league_id, from_round, rounds=3):
+    """Yaklaşan turların fikstürünü az sayıda çağrıyla çeker."""
+    out = []
+    for rnd in range(from_round, from_round + rounds):
+        for attempt in range(3):
+            try:
+                r = requests.get(
+                    f"https://www.thesportsdb.com/api/v1/json/{TSDB_KEY}/eventsround.php",
+                    params={"id": league_id, "r": rnd, "s": TSDB_SEASON},
+                    headers=HEADERS, timeout=20)
+                out.extend((r.json() or {}).get("events") or [])
+                break
+            except Exception:
+                time.sleep(2 + attempt * 3)
+        time.sleep(1.0)
+    return out
 
 
 def _tsdb_match(e, name_to_id):
@@ -474,10 +498,13 @@ def build_league(code, refresh=False):
         fixtures = [f for f in fixtures
                     if datetime.fromisoformat(f["kickoff"].replace("Z", "+00:00")) >= _today]
         if len(fixtures) < 4 and meta["tsdb"]:
-            # fixtures.csv gecikmişse TSDB fikstürüyle tamamla
+            # fixtures.csv gecikmişse TSDB'nin yaklaşan turlarıyla tamamla
             norm = _tsdb_name_map(name_to_id)
             seen = {(f["home"], f["away"]) for f in fixtures}
-            for e in tsdb_events(meta["tsdb"], TSDB_SEASON, refresh=refresh):
+            played_rounds = max(
+                (sum(1 for m in matches if t in (m["home"], m["away"]))
+                 for t in by_id), default=0)
+            for e in tsdb_next_fixtures(meta["tsdb"], played_rounds + 1, rounds=3):
                 h = norm.get(_norm_name(e.get("strHomeTeam") or ""))
                 a = norm.get(_norm_name(e.get("strAwayTeam") or ""))
                 if h and a and e.get("intHomeScore") is None and (h, a) not in seen:
