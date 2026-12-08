@@ -45,6 +45,24 @@ def _backtest_worker(code):
             _leagues[code]["value_bt"] = vb
 
 
+def _incomplete(state):
+    """Verisi eksik lig: fikstür yok ya da eğitim maçı çok az."""
+    return not state["fixtures"] or len(state["matches"]) < 80
+
+
+def _retry_worker(code):
+    import time as _t
+    for _ in range(8):
+        _t.sleep(90)
+        s = _leagues.get(code)
+        if s is None or not _incomplete(s):
+            return
+        try:
+            train_league(code)
+        except Exception:
+            pass
+
+
 def train_league(code, refresh=False):
     state = M.build_league(code, refresh=refresh)
     table_rows, table_order = compute_table(state["matches"], state["by_id"])
@@ -54,6 +72,8 @@ def train_league(code, refresh=False):
     with _lock:
         _leagues[code] = state
     threading.Thread(target=_backtest_worker, args=(code,), daemon=True).start()
+    if _incomplete(state):
+        threading.Thread(target=_retry_worker, args=(code,), daemon=True).start()
     return state
 
 
